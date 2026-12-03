@@ -289,6 +289,12 @@ window.__ModuleLoader__.load({
 .ls-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
 .ls-nodes { list-style: none; margin: 10px 0 0; padding: 0; }
 .ls-node { display: flex; align-items: center; gap: 8px; padding: 3px 0; font-size: 13px; }
+.ls-node-go { margin-left: auto; flex: none; font-size: 12px; padding: 1px 8px; }
+.ls-turnbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px;
+  font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.ls-ws-row { display: flex; align-items: center; gap: 8px; margin: 6px 0 2px; }
+.ls-ws-path { flex: 1; min-width: 0; font-size: 12px; color: var(--dsw-alias-label-secondary);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ls-journal-item { padding: 3px 0; font-size: 13px; color: var(--dsw-alias-label-secondary); }
 .ls-btn { font-family: inherit; font-size: 12px; padding: 3px 12px; cursor: pointer;
   background: var(--dsw-alias-brand-primary); color: var(--dsw-alias-label-primary-foreground, #fff);
@@ -913,6 +919,9 @@ window.__ModuleLoader__.load({
       const [hasMore, setHasMore] = useState(false)
       const [sessionId, setSessionId] = useState(initialSessionId || null)
       const [needRebind, setNeedRebind] = useState(false)
+      const [turns, setTurns] = useState(null)
+      const [turnLimit, setTurnLimit] = useState(16)
+      const [limitDraft, setLimitDraft] = useState('16')
       const lastSeqRef = useRef(null)
       const inFlightRef = useRef(false)
       const pendingIdRef = useRef(0)
@@ -920,24 +929,67 @@ window.__ModuleLoader__.load({
       const [doneInfo, setDoneInfo] = useState(null)
       const prevRunningRef = useRef(false)
       const runStartRef = useRef(null)
+      const rotateRef = useRef(false)
+      const boundRef = useRef(initialSessionId || null)
+      const bindGen = useRef(0)
+      const pollAgain = useRef(false)
+      const editingLimit = useRef(false)
+
+      // 切会话时作废进行中的轮询：旧响应带着旧游标，不能写回新会话
+      const switchSession = useCallback((id) => {
+        if (!id || id === boundRef.current) return false
+        bindGen.current += 1
+        boundRef.current = id
+        lastSeqRef.current = null
+        setSessionId(id)
+        setMessages([])
+        setTurns(null)
+        return true
+      }, [])
 
       const poll = useCallback(async () => {
-        if (inFlightRef.current) return
+        if (inFlightRef.current) { pollAgain.current = true; return }
         inFlightRef.current = true
+        const gen = bindGen.current
         try {
           const afterSeq = lastSeqRef.current
           const qs = `topic=${encodeURIComponent(topic)}&phase=${phase}` + (afterSeq != null ? `&afterSeq=${afterSeq}` : '')
           const r = await fetch(`/api/learning-space/session/messages?${qs}`)
           const j = await r.json()
+          if (gen !== bindGen.current) return
           if (!j.ok) {
             setErr(j.error)
             if (j.error === 'no session') setNeedRebind(true)
             return
           }
+          // 服务端绑定已经换了：丢掉这页（afterSeq 属于旧会话），下一轮从新会话重拉
+          if (j.sessionId && boundRef.current && j.sessionId !== boundRef.current) {
+            switchSession(j.sessionId)
+            return
+          }
           setErr(null)
-          setSessionId(j.sessionId)
+          if (j.sessionId) { boundRef.current = j.sessionId; setSessionId(j.sessionId) }
           setRunning(j.running)
           setHasMore(!!j.hasMore)
+          if (typeof j.turns === 'number') setTurns(j.turns)
+          if (typeof j.turnLimit === 'number' && !editingLimit.current) {
+            setTurnLimit(j.turnLimit)
+            setLimitDraft(String(j.turnLimit))
+          }
+          if (phase === 2 && typeof j.turns === 'number' && typeof j.turnLimit === 'number' &&
+            j.turns >= j.turnLimit && !j.running && !rotateRef.current) {
+            rotateRef.current = true
+            fetch('/api/learning-space/session/continue', {
+              method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ topic }),
+            }).then(r => r.json()).then(c => {
+              if (gen !== bindGen.current) return
+              if (!c.ok) return
+              if (c.sessionId) switchSession(c.sessionId)
+              if (c.rotated) toast.info('已达轮次上限', '已新开会话，接着讲')
+              poll()
+            }).catch(() => { /* 下次轮询再试 */ }).finally(() => { rotateRef.current = false })
+          }
           const incoming = Array.isArray(j.messages) ? j.messages : []
           const updates = Array.isArray(j.toolUpdates) ? j.toolUpdates : []
           if (incoming.length || updates.length) {
@@ -963,10 +1015,18 @@ window.__ModuleLoader__.load({
             lastSeqRef.current = lastSeqRef.current == null
               ? j.cursor : Math.max(lastSeqRef.current, j.cursor)
           }
-        } catch (e) { setErr(String(e)) } finally { inFlightRef.current = false }
-      }, [topic, phase])
+        } catch (e) { setErr(String(e)) } finally {
+          inFlightRef.current = false
+          if (pollAgain.current || gen !== bindGen.current) {
+            pollAgain.current = false
+            void poll()
+          }
+        }
+      }, [topic, phase, switchSession])
 
       useEffect(() => { poll(); const t = setInterval(poll, 2500); return () => clearInterval(t) }, [poll])
+      // 父级 overview 上的会话 id 变了（选章节新开）时丢掉旧消息，从新会话重新拉
+      useEffect(() => { if (switchSession(initialSessionId)) poll() }, [initialSessionId, switchSession, poll])
       // running 由 true→false 视为一轮结束：记下用时并短暂展示完成态
       useEffect(() => {
         if (running && !prevRunningRef.current) runStartRef.current = Date.now()
@@ -1000,9 +1060,14 @@ window.__ModuleLoader__.load({
           })
           const j = await r.json()
           if (j.ok) {
+            if (j.sessionId && j.sessionId !== boundRef.current) {
+              switchSession(j.sessionId)
+              if (j.rotated) toast.info('已达轮次上限', '已新开会话并送出这句')
+            }
             pendingIdRef.current += 1
+            const switched = !!(j.rotated && j.sessionId)
             const afterSeq = lastSeqRef.current == null ? -1 : lastSeqRef.current
-            setMessages(prev => [...prev, {
+            setMessages(prev => [...(switched ? [] : prev), {
               seq: -pendingIdRef.current, role: 'user', text, pending: true, afterSeq,
             }])
             poll()
@@ -1022,6 +1087,31 @@ window.__ModuleLoader__.load({
         if (await sendText(text)) setInput('')
       }
 
+      const saveLimit = async () => {
+        editingLimit.current = false
+        const n = Math.round(Number(limitDraft))
+        if (!Number.isInteger(n) || n < 4 || n > 80) {
+          setLimitDraft(String(turnLimit))
+          toast.warning('轮次上限无效', '请填 4 到 80 的整数')
+          return
+        }
+        if (n === turnLimit) return
+        try {
+          const r = await fetch('/api/learning-space/settings/turns', {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ turnLimit: n }),
+          })
+          const j = await r.json()
+          if (!j.ok) { setLimitDraft(String(turnLimit)); toast.error('没保存上', j.error || ''); return }
+          setTurnLimit(j.turnLimit)
+          setLimitDraft(String(j.turnLimit))
+          toast.success('轮次上限已更新', `每 ${j.turnLimit} 轮自动新开会话`)
+        } catch (e) {
+          setLimitDraft(String(turnLimit))
+          toast.error('没保存上', String(e))
+        }
+      }
+
       // 重新绑定：调 /session/start {rebind:true, phase} 只重建当前 phase 的会话，重置轮询
       const rebind = async () => {
         setNeedRebind(false)
@@ -1034,6 +1124,7 @@ window.__ModuleLoader__.load({
           })
           const j = await r.json()
           if (j.ok && j.sessionId) {
+            boundRef.current = j.sessionId
             setSessionId(j.sessionId)
             setMessages([])
             lastSeqRef.current = null
@@ -1113,19 +1204,40 @@ window.__ModuleLoader__.load({
           }),
           h('button', { className: 'ls-btn', type: 'button', disabled: sending || !input.trim(), onClick: send },
             sending ? '发送中…' : '发送')),
+        phase === 2 ? h('div', { className: 'ls-turnbar' },
+          h('span', null, turns == null ? '轮次统计中…' : `本会话 ${turns}/${turnLimit} 轮`),
+          h('label', null, '上限',
+            h('input', {
+              className: 'ls-input', type: 'number', min: 4, max: 80, value: limitDraft,
+              style: { width: 64, marginLeft: 6, padding: '2px 6px' },
+              onFocus: () => { editingLimit.current = true },
+              onChange: e => setLimitDraft(e.target.value),
+              onBlur: saveLimit,
+              onKeyDown: e => { if (e.key === 'Enter') e.currentTarget.blur() },
+            })),
+          h('span', null, '到上限后自动新开会话再继续')) : null,
       )
     }
 
     /** 材料扩展名白名单（与 Host 上传路由一致），供 file input 的 accept */
-    const ACCEPT = '.pdf,.md,.txt,.docx,.pptx,.xlsx,.csv,.json,.epub,.png,.jpg,.jpeg,.gif,.webp,.zip'
-    const MATERIAL_TIP = '优先用 md/txt/pdf/图片；docx/pptx/xlsx/epub/zip 仅存储，AI 读不出正文'
+    const ACCEPT = '.pdf,.md,.txt,.markdown,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.csv,.json,.epub,.png,.jpg,.jpeg,.gif,.webp,.zip,.html,.htm,.tex,.ipynb,.py,.js,.ts,.c,.cpp,.java,.go,.rs'
+    const MATERIAL_TIP = '支持 pdf、markdown、代码、图片和常见文档。单个不超过 80MB，可执行文件不能添加'
 
-    /** XHR 上传（fetch 无上传进度）：FormData + xhr.upload.onprogress 回传百分比 */
-    function uploadFiles(topic, fileList, onProgress) {
+    /** 宿主文件夹选择器；取消返回 null。没有选择器时抛错，调用方改走手工粘贴路径 */
+    async function pickDirectory() {
+      const ui = panelCtx && panelCtx.uiWorkspace
+      if (!ui || typeof ui.pickDirectory !== 'function') {
+        throw new Error('当前环境没有文件夹选择器，请直接粘贴绝对路径')
+      }
+      return ui.pickDirectory()
+    }
+
+    /** 单个文件一次请求，避免一个不合格或体积过大把整批都拒绝掉 */
+    function uploadOne(topic, file, onProgress) {
       return new Promise((resolve, reject) => {
         const fd = new FormData()
         fd.append('topic', topic)
-        for (const f of fileList) fd.append('file', f)
+        fd.append('file', file)
         const xhr = new XMLHttpRequest()
         xhr.open('POST', '/api/learning-space/materials/upload')
         if (xhr.upload && onProgress) {
@@ -1135,11 +1247,30 @@ window.__ModuleLoader__.load({
           let j = null
           try { j = JSON.parse(xhr.responseText) } catch { /* 非 JSON */ }
           if (xhr.status >= 200 && xhr.status < 300 && j && j.ok) resolve(j)
-          else reject(new Error((j && j.error) || `上传失败（HTTP ${xhr.status}）`))
+          else reject(new Error((j && j.error) || `添加资料失败（HTTP ${xhr.status}）`))
         }
-        xhr.onerror = () => reject(new Error('网络错误，上传失败'))
+        xhr.onerror = () => reject(new Error('网络错误，添加资料失败'))
         xhr.send(fd)
       })
+    }
+
+    async function uploadFiles(topic, fileList, onProgress) {
+      const files = Array.from(fileList || [])
+      const saved = []
+      const errors = []
+      for (let i = 0; i < files.length; i++) {
+        try {
+          const one = await uploadOne(topic, files[i], p => {
+            if (onProgress) onProgress((i + p) / files.length)
+          })
+          if (one.files) saved.push(...one.files)
+          if (one.errors && one.errors.length) errors.push(...one.errors)
+        } catch (e) {
+          errors.push(`${files[i].name}：${e.message || e}`)
+        }
+      }
+      if (!saved.length) throw new Error(errors.join('；') || '添加资料失败')
+      return { ok: true, files: saved, errors }
     }
 
     /** 隐藏 file input + 样式化按钮触发，选中即回调；tip 走 .ls-tip 悬停气泡 */
@@ -1148,7 +1279,11 @@ window.__ModuleLoader__.load({
       return h('span', { className: 'ls-file-label' },
         h('input', {
           ref, type: 'file', multiple: true, accept: ACCEPT, style: { display: 'none' },
-          onChange: e => { if (e.target.files && e.target.files.length) onFiles(e.target.files); e.target.value = '' },
+          onChange: e => {
+            const picked = Array.from(e.target.files || [])
+            e.target.value = ''
+            if (picked.length) onFiles(picked)
+          },
         }),
         h('button', {
           className: 'ls-btn' + (tip ? ' ls-tip' + (tipAlign === 'left' ? ' ls-tip-left' : '') : ''),
@@ -1179,11 +1314,17 @@ window.__ModuleLoader__.load({
         setUploading(true); setPct(0); setErr(null)
         try {
           const res = await uploadFiles(topic.name, files, p => setPct(Math.round(p * 100)))
-          toast.success('材料已导入', `${(res && res.files ? res.files.length : files.length) || files.length} 个文件`)
+          const failed = res && res.errors && res.errors.length ? res.errors.join('；') : ''
+          if (failed) {
+            setErr('添加资料失败：' + failed)
+            toast.error('添加资料失败', failed)
+          } else {
+            toast.success('材料已导入', `${(res && res.files ? res.files.length : files.length) || files.length} 个文件`)
+          }
           onRefresh()
         } catch (e) {
           const msg = String(e.message || e)
-          setErr(msg); toast.error('上传失败', msg)
+          setErr('添加资料失败：' + msg); toast.error('添加资料失败', msg)
         }
         finally { setUploading(false) }
       }
@@ -1263,10 +1404,11 @@ window.__ModuleLoader__.load({
     }
 
     /** 学习方案（节点列表 + 依赖图）：可折叠；阶段二默认收起，点标题或箭头展开 */
-    function PlanSection({ topic, defaultOpen, nodeStatus }) {
+    function PlanSection({ topic, defaultOpen, nodeStatus, onStudy, starting }) {
       const [open, setOpen] = useState(!!defaultOpen)
       const total = topic.nodes.length || topic.order.length || 0
       const done = topic.counts.done || 0
+      const canPick = canPickChapter(topic)
       return h('div', { className: 'ls-section' },
         h('div', {
           className: 'ls-side-head',
@@ -1281,9 +1423,42 @@ window.__ModuleLoader__.load({
             (topic.order.length ? topic.order : topic.nodes.map(n => n.label)).map(label =>
               h('li', { className: 'ls-node', key: label },
                 h('span', { className: 'ls-dot', style: { background: STATUS_COLOR[nodeStatus.get(label) || 'todo'] } }),
-                cleanLabel(label)))),
+                h('span', { style: { flex: 1, minWidth: 0 } }, cleanLabel(label)),
+                canPick && onStudy ? h('button', {
+                  className: 'ls-btn ls-node-go', type: 'button', disabled: !!starting,
+                  onClick: e => { e.stopPropagation(); onStudy(label) },
+                }, '学这节') : null))),
           h(MermaidGraph, { src: topic.planMermaid || '', nodes: topic.nodes, edges: topic.edges }),
         ) : null,
+      )
+    }
+
+    /** 课程生成文件的目录。更换只影响之后新开的会话 */
+    function WorkspaceRow({ topic, onChanged }) {
+      const [busy, setBusy] = useState(false)
+      const pick = async () => {
+        if (busy) return
+        setBusy(true)
+        try {
+          const dir = await pickDirectory()
+          if (!dir) return
+          const r = await fetch('/api/learning-space/topic/workspace', {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ topic: topic.name, workspace: dir }),
+          })
+          const j = await r.json()
+          if (!j.ok) { toast.error('工作空间未改', j.error || ''); return }
+          toast.success('工作空间已更新', '从下一次新开的会话开始生效')
+          onChanged()
+        } catch (e) { toast.error('选择文件夹失败', String(e.message || e)) }
+        finally { setBusy(false) }
+      }
+      const pathText = topic.workspace
+        || '未指定，下次新开会话会自动建在学习空间的 workspaces 目录'
+      return h('div', { className: 'ls-ws-row' },
+        h('span', { className: 'ls-ws-path', title: topic.workspace || pathText }, `工作空间：${pathText}`),
+        h('button', { className: 'ls-btn', type: 'button', disabled: busy, onClick: pick },
+          busy ? '…' : (topic.workspace ? '更换' : '指定文件夹')),
       )
     }
 
@@ -1331,7 +1506,11 @@ window.__ModuleLoader__.load({
           onStartPhase2: name => onStart(name, 2),
           onToggleWebSearch,
         }),
-        h(PlanSection, { topic, defaultOpen: phase === 1, nodeStatus }),
+        h(WorkspaceRow, { topic, onChanged: onRefresh }),
+        h(PlanSection, {
+          topic, defaultOpen: phase === 1, nodeStatus, starting,
+          onStudy: label => onStart(topic.name, 2, false, label),
+        }),
         h(MaterialList, { topic, onRefresh }),
         h(QuizHistory, { topic: topic.name, refreshKey: quizTick }),
         phase === 2 ? h(StudyLogList, { topic }) : null,
@@ -1349,8 +1528,16 @@ window.__ModuleLoader__.load({
     /** 节点标签清洗：去掉 mermaid 里带的 <br/> 换行标记（显示层处理，源数据不动） */
     const cleanLabel = s => String(s || '').replace(/<br\s*\/?>/gi, ' ').replace(/\s{2,}/g, ' ').trim()
 
+    /** 骨架计划（无条件真理 / 目标）还不能点章节；阶段二或计划已成型才显示 */
+    const canPickChapter = topic => {
+      const nodes = (topic && topic.nodes) || []
+      const skeleton = nodes.length === 2 && nodes.every(n => n.label === '无条件真理' || n.label === '目标')
+      if (skeleton) return false
+      return !!(topic && (topic.planReady || topic.phase === 2))
+    }
+
     /** 专注页左栏：节点手风琴——点节点展开该节点的教学笔记（notes/<节点>.md） */
-    function NodeAccordion({ topic }) {
+    function NodeAccordion({ topic, onStudy, starting }) {
       const [openNode, setOpenNode] = useState(null)
       const [notes, setNotes] = useState({})   // label -> content（''/null = 暂时无内容，展开期间继续跟取）
       const nodes = topic.nodes.length ? topic.nodes : (topic.order || []).map(l => ({ id: l, label: l, status: 'todo' }))
@@ -1385,7 +1572,11 @@ window.__ModuleLoader__.load({
               style: { cursor: 'pointer' },
             },
               h('span', { className: 'ls-dot', style: { background: STATUS_COLOR[n.status] || STATUS_COLOR.todo, flex: 'none' } }),
-              h('span', { className: 'ls-side-name' }, `${open ? '▾' : '▸'} ${disp}`)),
+              h('span', { className: 'ls-side-name' }, `${open ? '▾' : '▸'} ${disp}`),
+              canPickChapter(topic) && onStudy ? h('button', {
+                className: 'ls-btn ls-node-go', type: 'button', disabled: !!starting,
+                onClick: e => { e.stopPropagation(); onStudy(label) },
+              }, '学这节') : null),
             open ? h('div', {
               className: 'ls-md-p',
               style: { padding: '8px 10px 8px 24px', fontSize: 13, lineHeight: 1.8 },
@@ -1419,7 +1610,11 @@ window.__ModuleLoader__.load({
               onClick: () => onStart(topic.name, 2, true),
             }, starting ? '…' : '重新学习 ↻') : null,
             topic.nodes.length ? h(NotificationBell, { nodes: topic.nodes }) : null),
-          h(NodeAccordion, { topic }),
+          h(WorkspaceRow, { topic, onChanged: onRefresh }),
+          h(NodeAccordion, {
+            topic, starting,
+            onStudy: label => onStart(topic.name, 2, false, label),
+          }),
           h(MaterialList, { topic, onRefresh })),
         h('div', { className: 'ls-focus-right' },
           h(ChatWindow, {
@@ -1484,7 +1679,7 @@ window.__ModuleLoader__.load({
               `当前进度 ${topic.counts.done || 0}/${total} 已确认，材料 ${((topic.materials) || []).length} 个。`),
             h('p', { style: { margin: 0 } },
               h('strong', null, '删除后学习计划、错题本、学习记录、答题记录和上传材料均不可恢复。'),
-              '摸底/学习会话会保留在会话列表中，可自行归档。')),
+              '摸底/学习会话会保留在会话列表中，可自行归档。你自己指定的工作空间文件夹不会删除；自动建在学习空间里的工作空间会一并删除。')),
           h('div', { className: 'ls-modal-actions' },
             h('button', { className: 'ls-btn', type: 'button', disabled: busy, onClick: onCancel }, '取消'),
             h('button', {
@@ -1507,6 +1702,7 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false)
       const [err, setErr] = useState(null)
       const [applyNotice, setApplyNotice] = useState(null)
+      const [turnDraft, setTurnDraft] = useState('16')
 
       useEffect(() => {
         let alive = true
@@ -1528,6 +1724,7 @@ window.__ModuleLoader__.load({
           setCatalog(cat || null)
           setCatalogError(j.ok ? (j.error || null) : (j.error || '加载失败'))
           setFollowDefault(follow); setProvider(prov); setModel(mdl); setSavedStale(stale)
+          if (typeof j.turnLimit === 'number') setTurnDraft(String(j.turnLimit))
         }).catch(e => { if (alive) { setCatalog(null); setCatalogError(String(e)) } })
         return () => { alive = false }
       }, [])
@@ -1545,6 +1742,10 @@ window.__ModuleLoader__.load({
       const save = async () => {
         if (busy) return
         setBusy(true); setErr(null); setApplyNotice(null)
+        const turnN = Math.round(Number(turnDraft))
+        if (!Number.isInteger(turnN) || turnN < 4 || turnN > 80) {
+          setErr('轮次上限需为 4 到 80 的整数'); setBusy(false); return
+        }
         let sel = null
         if (!followDefault) {
           if (!provider || !model) { setErr('请先选择模型'); setBusy(false); return }
@@ -1554,6 +1755,12 @@ window.__ModuleLoader__.load({
           if (m && m.reasoning && m.reasoning.defaultEffort) sel.reasoningEffort = m.reasoning.defaultEffort
         }
         try {
+          const tr = await fetch('/api/learning-space/settings/turns', {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ turnLimit: turnN }),
+          })
+          const tj = await tr.json()
+          if (!tj.ok) { setErr(tj.error || '轮次上限没保存上'); toast.error('保存失败', tj.error || ''); return }
           const r = await fetch('/api/learning-space/settings/model', {
             method: 'POST', headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ model: sel,
@@ -1609,6 +1816,13 @@ window.__ModuleLoader__.load({
               applyNow && followDefault
                 ? h('div', { key: 'an', className: 'ls-set-note' }, '跟随默认不会改动已有会话。')
                 : null,
+              h('label', { key: 'turns', className: 'ls-set-label' }, '讲课轮次上限（4–80）'),
+              h('input', {
+                key: 'turninput', className: 'ls-input', type: 'number', min: 4, max: 80,
+                value: turnDraft, onChange: e => setTurnDraft(e.target.value),
+              }),
+              h('p', { key: 'turndoc', className: 'ls-set-note' },
+                '学习会话达到这个轮次后自动新开一个会话接着讲。对话窗底部也能改。'),
               h('p', { key: 'doc', className: 'ls-set-note' },
                 '选择会保存到项目根 .learning-space.json，新建的教学会话将使用该模型；',
                 '宿主会同时把它记为部署默认偏好（DSH 设置里可改回）。'),
@@ -1629,34 +1843,46 @@ window.__ModuleLoader__.load({
     function NewTopicForm({ onCreated }) {
       const [name, setName] = useState('')
       const [goal, setGoal] = useState('')
+      const [workspace, setWorkspace] = useState('')
       const [files, setFiles] = useState([])
       const [busy, setBusy] = useState(false)
       const [err, setErr] = useState(null)
-      const fileRef = useRef(null)
+      const chooseWorkspace = async () => {
+        try {
+          const dir = await pickDirectory()
+          if (dir) setWorkspace(dir)
+        } catch (e2) { setErr(String(e2.message || e2)) }
+      }
       const submit = async e => {
         e.preventDefault()
         const t = name.trim()
         if (!t || busy) return
         setBusy(true); setErr(null)
         try {
-          // 第一步：建课
           const r = await fetch('/api/learning-space/topic/create', {
             method: 'POST', headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ topic: t, goal: goal.trim() }),
+            body: JSON.stringify({ topic: t, goal: goal.trim(), workspace: workspace.trim() || undefined }),
           })
           const j = await r.json()
           if (!j.ok) { setErr(j.error || '创建失败'); toast.error('创建失败', j.error || ''); return }
-          // 第二步：对所选文件上传（失败有补救路径：课程已建成，详情区可再导入）
+          let uploaded = 0
+          let uploadErr = ''
           if (files.length) {
-            try { await uploadFiles(t, files) }
-            catch (e2) {
-              const msg = `课程已创建，但材料上传失败：${e2.message || e2}`
-              setErr(msg); toast.warning('材料上传失败', msg)
-            }
+            try {
+              const up = await uploadFiles(t, files)
+              uploaded = up.files ? up.files.length : 0
+              if (up.errors && up.errors.length) uploadErr = up.errors.join('；')
+            } catch (e2) { uploadErr = String(e2.message || e2) }
           }
-          setName(''); setGoal(''); setFiles([])
+          setName(''); setGoal(''); setWorkspace(''); setFiles([])
           onCreated(t)
-          toast.success('课程已创建', files.length ? `${t} · ${files.length} 个材料` : t)
+          if (uploadErr && uploaded) toast.warning('部分资料没加上', uploadErr)
+          else if (uploadErr) {
+            setErr('课程已创建，添加资料失败：' + uploadErr)
+            toast.error('添加资料失败', uploadErr)
+          }
+          if (!uploadErr) toast.success('课程已创建', uploaded ? `${t} · ${uploaded} 个材料` : t)
+          else if (uploaded) toast.success('课程已创建', `${t} · 已加入 ${uploaded} 个材料`)
         } catch (e2) {
           setErr(String(e2)); toast.error('创建失败', String(e2))
         }
@@ -1668,6 +1894,14 @@ window.__ModuleLoader__.load({
           onChange: e => setName(e.target.value) }),
         h('input', { className: 'ls-input', placeholder: '学习目标（可选）', value: goal,
           onChange: e => setGoal(e.target.value) }),
+        h('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
+          h('input', {
+            className: 'ls-input', style: { flex: 1, minWidth: 0 },
+            placeholder: '工作空间文件夹，生成文件放这里（可空）',
+            value: workspace, onChange: e => setWorkspace(e.target.value),
+          }),
+          h('button', { className: 'ls-btn', type: 'button', disabled: busy, onClick: chooseWorkspace }, '选择'),
+        ),
         h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
           h(FilePickButton, {
             onFiles: fl => setFiles(prev => [...prev, ...Array.from(fl)]),
@@ -1700,6 +1934,8 @@ window.__ModuleLoader__.load({
       const [studyView, setStudyView] = useState(null)
       // 模型设置弹窗：非空时渲染 ModelSettingsDialog
       const [modelSettings, setModelSettings] = useState(false)
+      // 刚创建的会话：overview 还没刷新时先用它，对上一次后就不再覆盖
+      const [liveSession, setLiveSession] = useState(null)
 
       const load = useCallback(() => {
         fetch('/api/learning-space/overview').then(r => r.json())
@@ -1707,6 +1943,15 @@ window.__ModuleLoader__.load({
           .catch(e => setError(String(e)))
       }, [])
       useEffect(() => { load(); const t = setInterval(load, 15000); return () => clearInterval(t) }, [load])
+      useEffect(() => {
+        if (!liveSession || liveSession.seen || !data) return
+        const topic = data.topics.find(t => t.name === liveSession.topic)
+        if (!topic) return
+        const shown = liveSession.phase === 2 ? topic.phase2SessionId : topic.phase1SessionId
+        if (topic.phase === liveSession.phase && shown === liveSession.sessionId) {
+          setLiveSession(s => (s && s.sessionId === liveSession.sessionId ? { ...s, seen: true } : s))
+        }
+      }, [data, liveSession])
 
       // 默认选中第一门课；已选课程被删则回退
       useEffect(() => {
@@ -1718,20 +1963,33 @@ window.__ModuleLoader__.load({
       }, [data])
 
       // rebind=true：抛弃旧绑定强制新建会话并重注 seed（「重新学习」用；旧会话保留在会话列表）
-      const startLearning = useCallback(async (topic, phase, rebind) => {
+      const startLearning = useCallback(async (topic, phase, rebind, focusNode) => {
         setStarting(topic)
         try {
           const r = await fetch('/api/learning-space/session/start', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(rebind ? { topic, phase, rebind: true } : { topic, phase }),
+            body: JSON.stringify({
+              topic, phase,
+              ...(rebind ? { rebind: true } : {}),
+              ...(focusNode ? { focusNode } : {}),
+            }),
           })
           const j = await r.json()
           if (j.ok && j.sessionId) {
             setSelectedTopic(topic)        // 切到该课程详情
             setChatTopic(topic)            // 详情区展开内嵌对话窗（单窗互斥；窗内按 topic.phase 路由）
             setStudyView(topic)            // 直接进入专注学习页（左知识右问答，可返回）
-            toast.success(phase === 1 ? '摸底会话已创建' : '学习会话已创建', topic)
+            setLiveSession({
+              topic,
+              phase: j.phase || (focusNode ? 2 : phase),
+              sessionId: j.sessionId,
+              seen: false,
+            })
+            toast.success(
+              focusNode ? `开始学习「${cleanLabel(focusNode)}」` : phase === 1 ? '摸底会话已创建' : '学习会话已创建',
+              topic,
+            )
             load()
           } else {
             setError(j.error || '创建会话失败')
@@ -1786,8 +2044,21 @@ window.__ModuleLoader__.load({
       }, [deleting, selectedTopic, load])
 
       const selected = data && data.topics.find(t => t.name === selectedTopic)
+      // 刚点的会话比 overview 新时，先把 phase / sessionId 盖上去，避免还停在摸底会话
+      const overlaySession = topic => {
+        if (!topic || !liveSession || liveSession.seen || liveSession.topic !== topic.name) return topic
+        const shown = liveSession.phase === 2 ? topic.phase2SessionId : topic.phase1SessionId
+        if (topic.phase === liveSession.phase && shown === liveSession.sessionId) return topic
+        return {
+          ...topic,
+          phase: liveSession.phase,
+          ...(liveSession.phase === 2
+            ? { phase2SessionId: liveSession.sessionId }
+            : { phase1SessionId: liveSession.sessionId }),
+        }
+      }
       // 专注学习页：课程还在就整面板切换（overview 刷新后 topic 对象取最新）
-      const studyTopic = studyView && data ? data.topics.find(t => t.name === studyView) : null
+      const studyTopic = studyView && data ? overlaySession(data.topics.find(t => t.name === studyView)) : null
       if (studyTopic) return h('div', { className: 'ls-panel' },
         h('style', null, css),
         h(ToastHost),
@@ -1824,7 +2095,7 @@ window.__ModuleLoader__.load({
           selected
             ? h(TopicDetail, {
                 key: selected.name,
-                topic: selected,
+                topic: overlaySession(selected),
                 starting: starting === selected.name,
                 chat: chatTopic === selected.name,
                 onStart: startLearning,
