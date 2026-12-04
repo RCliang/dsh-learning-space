@@ -50,8 +50,9 @@ export function matchPlanNode(plan, want) {
   return null
 }
 
-/** 笔记文件名匹配：精确、清洗、归一化，再退到冒号或破折号前的短名（html-basics: … → html-basics.md） */
-export function matchNoteFile(files, node) {
+/** 笔记文件名匹配：精确、清洗、归一化，再按节点 id，最后退到冒号或破折号前的短名。
+ *  Windows 文件名不能含 : ，笔记常按 id 存成 html-basics.md，面板传来的是完整标签。 */
+export function matchNoteFile(files, node, id) {
   const raw = String(node || '')
   const stem = n => n.replace(/\.md$/i, '')
   const norm = s => s.replace(/[\s\u3000（）()：:、，,。.\-—_/\\]/g, '')
@@ -60,6 +61,10 @@ export function matchNoteFile(files, node) {
     || stem(f) === raw.replace(/[\\/:*?"<>|]/g, '-')
     || norm(stem(f)) === norm(raw))
   if (exact) return exact
+  if (id) {
+    const byId = files.find(f => stem(f) === id || norm(stem(f)) === norm(String(id)))
+    if (byId) return byId
+  }
   const lead = raw.split(/[：:—–]/)[0].trim()
   if (!lead || lead === raw.trim()) return null
   return files.find(f => stem(f) === lead || norm(stem(f)) === norm(lead)) || null

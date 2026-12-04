@@ -63,6 +63,7 @@ test('笔记文件名替换非法字符，匹配三级回退', () => {
   assert.equal(matchNoteFile(files, '链式法则'), '链式法则.md')
   assert.equal(matchNoteFile(files, '积分/分部'), '积分-分部.md')
   assert.equal(matchNoteFile(files, '没有'), null)
+  assert.equal(matchNoteFile(['html-basics.md'], '控件是什么', 'html-basics'), 'html-basics.md')
 })
 
 test('抽出最后一个带 nodes 或 unmatched 的对象', () => {
