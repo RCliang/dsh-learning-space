@@ -7,8 +7,14 @@ import { readFile, writeFile, mkdir, readdir, stat, rm } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
+import { homedir } from 'node:os'
 import { randomUUID as cryptoRandomUUID } from 'node:crypto'
 import { annotateQuiz, appendQuizLog, parseQuizLog } from './quiz.js'
+import {
+  isSkeletonPlan, matchNoteFile, normalizeIngest, clipInbox, PRESERVE_EXCERPT_LINE,
+  decideIngestRequest, decideSettle, latestTurnReply, buildIngestWrites, ingestPrompt, retryPrompt,
+  preserveExcerpts,
+} from './ingest.js'
 
 export const inject = ['tools', 'webServer', 'sessionController', 'sessionTitle', 'sessions']
 
@@ -27,7 +33,7 @@ function parseFrontmatter(text) {
 }
 
 /** 解析 plan.md：mermaid 节点/边 + checkbox 状态 */
-function parsePlan(text) {
+export function parsePlan(text) {
   const fm = parseFrontmatter(text)
   const nodes = []
   const edges = []
@@ -89,6 +95,12 @@ function parsePlan(text) {
           .sort((a, b) => norm(b).length - norm(a).length)
         if (cands.length) { st = cbStatus[cands[0]]; key = cands[0] }
       }
+      if (st === undefined && n.label) {
+        const lead = s => String(s || '').split(/[：:—–]/)[0].replace(/[\s\u3000]/g, '')
+        const want = lead(n.label)
+        const found = want ? Object.keys(cbStatus).find(k => lead(k) === want) : ''
+        if (found) { st = cbStatus[found]; key = found }
+      }
     }
     if (st !== undefined) n.status = st
     // 匹配到的 checkbox 原文：导出报告提取节点的学习内容描述（标签后的括号注释等）
@@ -124,6 +136,10 @@ async function listTopics(root) {
       try { notes = (await readdir(path.join(dir, e.name, 'notes'))).filter(f => f.endsWith('.md')) } catch { /* 无笔记 */ }
       // 两阶段会话状态：读侧推导（旧 {sessionId} → phase2 存量），sessionId 保留为镜像字段
       const sessionState = await readSessionState(path.join(dir, e.name))
+      // 未归类收件箱读失败当空，不能因此跳过整门课
+      let inboxRaw = ''
+      try { inboxRaw = await readFile(path.join(dir, e.name, 'inbox.md'), 'utf8') } catch { /* 无收件箱 */ }
+      const inboxPreview = clipInbox(inboxRaw)
       const planReady = sessionState.phase === 1 && plan.nodes.length >= 2 && !isSkeletonPlan(plan.nodes)
       let studyLog = []
       try { studyLog = parseStudyLog(await readFile(path.join(dir, e.name, 'study-log.md'), 'utf8')) } catch { /* 无学习记录 */ }
@@ -140,6 +156,8 @@ async function listTopics(root) {
         mistakes, notes, sessionId: sessionState.phase2SessionId ?? sessionState.phase1SessionId,
         phase: sessionState.phase, phase1SessionId: sessionState.phase1SessionId,
         phase2SessionId: sessionState.phase2SessionId, webSearch: sessionState.webSearch,
+        workspace: sessionState.workspace, workspaceOwned: sessionState.workspaceOwned,
+        ingest: sessionState.ingest, inbox: inboxPreview.inbox, inboxTruncated: inboxPreview.inboxTruncated,
         planReady, studyLog: studyLog.slice().reverse().slice(0, 50), materials })
     } catch { /* 无 plan.md 的目录跳过 */ }
   }
@@ -274,47 +292,74 @@ async function readRawBody(req, cap) {
  * Content-Disposition 的 name / filename（filename*= 优先，RFC 5987）。
  * 文本字段转字符串，文件字段保留 Buffer。解析不出任何 part → 400。
  */
+/** Content-Disposition 里的文件名：filename* 优先，其次带引号，再次不带引号 */
+function filenameFromDisposition(disp) {
+  const star = /filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i.exec(disp)
+  if (star) {
+    const raw = star[1].trim().replace(/^"|"$/g, '')
+    try { return decodeURIComponent(raw) } catch { return raw }
+  }
+  const quoted = /filename\s*=\s*"((?:[^"\\]|\\.)*)"/i.exec(disp)
+  if (quoted) return quoted[1].replace(/\\(.)/g, '$1')
+  const plain = /filename\s*=\s*([^;\r\n]+)/i.exec(disp)
+  if (plain) return plain[1].trim().replace(/^"|"$/g, '')
+  return ''
+}
+
+/** 下一个行首 boundary 的位置（内容里偶然出现的 boundary 字面量不算） */
+function findBoundary(buffer, from, delim) {
+  let i = from
+  while (i < buffer.length) {
+    const at = buffer.indexOf(delim, i)
+    if (at === -1) return -1
+    if (at === 0 || buffer[at - 1] === 10) return at
+    i = at + 1
+  }
+  return -1
+}
+
 function parseMultipart(buffer, contentType) {
   const bm = /boundary=(?:"([^"]+)"|([^\s;]+))/i.exec(String(contentType || ''))
   if (!bm) { const e = new Error('missing multipart boundary'); e.status = 400; throw e }
-  const boundary = bm[1] || bm[2]
+  const boundary = (bm[1] || bm[2] || '').trim()
+  if (!boundary) { const e = new Error('missing multipart boundary'); e.status = 400; throw e }
   const delim = Buffer.from('--' + boundary)
-  // 行首 boundary（前面必是 \r\n；首个除外）——避免文件内容里恰好出现 boundary 字面量而截断
-  const lineDelim = Buffer.concat([Buffer.from('\r\n'), delim])
   const fields = {}
   const files = []
-  let pos = buffer.indexOf(delim)
+  let pos = findBoundary(buffer, 0, delim)
   if (pos === -1) { const e = new Error('invalid multipart body'); e.status = 400; throw e }
-  while (pos !== -1) {
-    // part 起点：分隔符行后的 \r\n；结尾分隔符是 --boundary--
+  while (pos !== -1 && pos < buffer.length) {
     let start = pos + delim.length
     if (buffer.slice(start, start + 2).toString('latin1') === '--') break
-    start += 2
-    const headEnd = buffer.indexOf('\r\n\r\n', start)
+    if (buffer[start] === 13 && buffer[start + 1] === 10) start += 2
+    else if (buffer[start] === 10) start += 1
+    else break
+    let headEnd = buffer.indexOf('\r\n\r\n', start)
+    let sepLen = 4
+    const headEndLf = buffer.indexOf('\n\n', start)
+    if (headEnd === -1 || (headEndLf !== -1 && headEndLf < headEnd)) {
+      headEnd = headEndLf
+      sepLen = 2
+    }
     if (headEnd === -1) break
-    const next = buffer.indexOf(lineDelim, headEnd)
-    if (next === -1) break
     const head = buffer.slice(start, headEnd).toString('utf8')
-    // part 体区到 \r\n--boundary 为止（不含该 \r\n）
-    const data = buffer.slice(headEnd + 4, next)
-    const cd = /content-disposition:([^\r\n]*)/i.exec(head)
+    const bodyStart = headEnd + sepLen
+    const at = findBoundary(buffer, bodyStart, delim)
+    if (at === -1) break
+    let dataEnd = at
+    if (dataEnd >= 2 && buffer[dataEnd - 2] === 13 && buffer[dataEnd - 1] === 10) dataEnd -= 2
+    else if (dataEnd >= 1 && buffer[dataEnd - 1] === 10) dataEnd -= 1
+    const data = buffer.slice(bodyStart, Math.max(bodyStart, dataEnd))
+    const cd = /content-disposition:\s*([^\r\n]*)/i.exec(head)
     if (cd) {
       const disp = cd[1]
-      const nameM = /name="((?:[^"\\]|\\.)*)"/i.exec(disp)
-      const name = nameM ? nameM[1].replace(/\\(.)/g, '$1') : ''
-      // filename*=UTF-8''...（RFC 5987，百分号解码）优先于普通 filename
-      let filename = ''
-      const starM = /filename\*=(?:utf-8|UTF-8)''([^;\r\n]+)/i.exec(disp)
-      if (starM) {
-        try { filename = decodeURIComponent(starM[1].trim()) } catch { filename = starM[1].trim() }
-      } else {
-        const fileM = /filename="((?:[^"\\]|\\.)*)"/i.exec(disp)
-        if (fileM) filename = fileM[1].replace(/\\(.)/g, '$1')
-      }
+      const nameM = /name="((?:[^"\\]|\\.)*)"/i.exec(disp) || /name=([^;\s]+)/i.exec(disp)
+      const name = nameM ? nameM[1].replace(/^"|"$/g, '').replace(/\\(.)/g, '$1') : ''
+      const filename = filenameFromDisposition(disp)
       if (filename) files.push({ name: name || 'file', filename, data })
       else if (name) fields[name] = data.toString('utf8')
     }
-    pos = next + 2
+    pos = at
   }
   if (!Object.keys(fields).length && !files.length) {
     const e = new Error('invalid multipart body: no parts'); e.status = 400; throw e
@@ -322,17 +367,26 @@ function parseMultipart(buffer, contentType) {
   return { fields, files }
 }
 
-/** 材料扩展名白名单（小写比较） */
-const MATERIAL_EXTS = new Set(['pdf', 'md', 'txt', 'docx', 'pptx', 'xlsx', 'csv', 'json', 'epub', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'zip'])
-const MAX_FILE_SIZE = 20 * 1024 * 1024        // 单文件 20MB
+/** 只拦可执行文件；讲义、代码、笔记、无扩展名文本都允许 */
+const BLOCKED_MATERIAL_EXTS = new Set(['exe', 'dll', 'bat', 'cmd', 'com', 'scr', 'msi', 'apk', 'app'])
+const MAX_FILE_SIZE = 80 * 1024 * 1024        // 单文件 80MB
 const MAX_TOPIC_TOTAL = 200 * 1024 * 1024     // 课程总量 200MB
-const MAX_UPLOAD_BODY = 25 * 1024 * 1024      // 请求级硬顶 25MB
+const MAX_UPLOAD_BODY = 96 * 1024 * 1024      // 请求级硬顶（单次可含一个大文件）
 
-/** 材料文件名清洗：去 Windows 非法字符与首尾空白/点；空名拒绝 */
+/** 材料文件名清洗：只取最后一段（兼容 Electron 带绝对路径的 filename），去非法字符 */
 function cleanMaterialName(filename) {
-  let n = String(filename || '').replace(/[\\/:*?"<>|]/g, '').trim().replace(/^[. ]+|[. ]+$/g, '')
+  let n = String(filename || '').replace(/\\/g, '/')
+  const slash = n.lastIndexOf('/')
+  if (slash >= 0) n = n.slice(slash + 1)
+  n = n.replace(/[\\/:*?"<>|]/g, '').trim().replace(/^[. ]+|[. ]+$/g, '')
   if (!n || n === '.' || n === '..') { const e = new Error('文件名为空或不合法'); e.status = 400; throw e }
   return n
+}
+
+function materialExt(name) {
+  const dot = name.lastIndexOf('.')
+  if (dot <= 0) return ''
+  return name.slice(dot + 1).toLowerCase()
 }
 
 /** 同名冲突：name-1.ext、name-2.ext 依序找空位，不覆盖 */
@@ -368,18 +422,35 @@ async function journalLines(root, limit = 8) {
  * 存量课程直接进阶段二续学；webSearch 缺省 true（对齐 learn_guide 现有「上网检索核实」）。
  * 无 session.json 返回初始空态（phase 1、双空）。
  */
+function emptySessionState() {
+  return {
+    phase: 1, phase1SessionId: null, phase2SessionId: null, webSearch: true,
+    workspace: null, workspaceOwned: false,
+    ingest: normalizeIngest(null),
+  }
+}
+
 async function readSessionState(topicDir) {
   let raw = null
   try { raw = JSON.parse(await readFile(path.join(topicDir, 'session.json'), 'utf8')) } catch { /* 未绑定 */ }
-  if (!raw) return { phase: 1, phase1SessionId: null, phase2SessionId: null, webSearch: true }
+  if (!raw) return emptySessionState()
+  const workspace = typeof raw.workspace === 'string' && raw.workspace.trim() ? raw.workspace : null
+  const workspaceOwned = raw.workspaceOwned === true
   if (raw.phase == null && raw.sessionId) {
-    return { phase: 2, phase1SessionId: null, phase2SessionId: raw.sessionId, webSearch: raw.webSearch !== false }
+    return {
+      phase: 2, phase1SessionId: null, phase2SessionId: raw.sessionId,
+      webSearch: raw.webSearch !== false, workspace, workspaceOwned,
+      ingest: normalizeIngest(raw && raw.ingest),
+    }
   }
   const phase1SessionId = raw.phase1SessionId ?? null
   const phase2SessionId = raw.phase2SessionId ?? null
   let phase = raw.phase
   if (phase !== 1 && phase !== 2) phase = phase2SessionId ? 2 : 1
-  return { phase, phase1SessionId, phase2SessionId, webSearch: raw.webSearch !== false }
+  return {
+    phase, phase1SessionId, phase2SessionId, webSearch: raw.webSearch !== false, workspace, workspaceOwned,
+    ingest: normalizeIngest(raw && raw.ingest),
+  }
 }
 
 /** 写侧始终带镜像 sessionId = phase2SessionId ?? phase1SessionId：回滚到旧插件仍能路由到会话 */
@@ -390,6 +461,9 @@ async function writeSessionState(topicDir, state) {
     phase2SessionId: state.phase2SessionId ?? null,
     webSearch: state.webSearch !== false,
     sessionId: state.phase2SessionId ?? state.phase1SessionId ?? null,
+    workspace: state.workspace || null,
+    workspaceOwned: state.workspaceOwned === true,
+    ingest: normalizeIngest(state.ingest),
   }
   await writeFile(path.join(topicDir, 'session.json'), JSON.stringify(doc, null, 2), 'utf8')
   return doc
@@ -397,11 +471,38 @@ async function writeSessionState(topicDir, state) {
 
 // ── 模型选择持久化（项目根 .learning-space.json） ──────────────
 
+const DEFAULT_TURN_LIMIT = 16
+
+/** 轮次上限：4–80 的整数，非法返回 null（调用方决定是拒绝还是回默认） */
+function clampTurnLimit(n) {
+  const v = Number(n)
+  if (!Number.isFinite(v)) return null
+  const i = Math.round(v)
+  if (i < 4 || i > 80) return null
+  return i
+}
+
+async function readSpaceConfig(root) {
+  try {
+    const raw = JSON.parse(await readFile(path.join(root, '.learning-space.json'), 'utf8'))
+    return raw && typeof raw === 'object' ? raw : {}
+  } catch { return {} }
+}
+
+async function writeSpaceConfig(root, patch) {
+  const cur = await readSpaceConfig(root)
+  await writeFile(path.join(root, '.learning-space.json'),
+    JSON.stringify({ ...cur, ...patch }, null, 2), 'utf8')
+}
+
+async function readTurnLimit(root) {
+  const n = clampTurnLimit((await readSpaceConfig(root)).turnLimit)
+  return n || DEFAULT_TURN_LIMIT
+}
+
 /** 读模型选择：无文件 / 坏 JSON / 形状不合法 → null（= 跟随宿主默认，与现状一致） */
 async function readModelSelection(root) {
-  let raw = null
-  try { raw = JSON.parse(await readFile(path.join(root, '.learning-space.json'), 'utf8')) }
-  catch { /* 无文件或坏 JSON：按 null 处理，可 warn 但不必打扰 */ }
+  const raw = await readSpaceConfig(root)
   const m = raw && raw.model
   if (!m || typeof m !== 'object' || typeof m.provider !== 'string' || !m.provider ||
     typeof m.model !== 'string' || !m.model) return null
@@ -410,10 +511,9 @@ async function readModelSelection(root) {
   return sel
 }
 
-/** 写模型选择：sel 为 null 时写 {model:null}（读侧与无文件等价） */
+/** 写模型选择：只改 model 字段，保留 turnLimit 等其它设置 */
 async function writeModelSelection(root, sel) {
-  await writeFile(path.join(root, '.learning-space.json'),
-    JSON.stringify({ model: sel ?? null }, null, 2), 'utf8')
+  await writeSpaceConfig(root, { model: sel ?? null })
 }
 
 /** 立即应用的目标会话：phase2 优先，无则 phase1，都未绑定返回 null */
@@ -436,40 +536,160 @@ function phaseSessionId(state, phase) {
   return phase === 1 ? state.phase1SessionId : phase === 2 ? state.phase2SessionId : null
 }
 
+// ── 课程工作空间（会话 cwd，生成文件与 profile 目录隔离） ──────────
+
+function pathsEqual(a, b) {
+  return path.resolve(a) === path.resolve(b)
+}
+
+/** child 在 parent 内或就是 parent（resolve 之后比较，不跟随符号链接） */
+function isInsideDir(parent, child) {
+  const rel = path.relative(path.resolve(parent), path.resolve(child))
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
+}
+
+function defaultWorkspace(root, topic) {
+  return path.join(root, 'workspaces', topic)
+}
+
+/** 拒绝把工作空间指到配置目录本身、课程数据目录，或另一门课的自动工作空间 */
+function workspaceRejected(root, abs, topic) {
+  const resolved = path.resolve(abs)
+  if (pathsEqual(resolved, root)) return '工作空间不能直接用软件配置目录，请另选一个文件夹'
+  for (const sub of ['curriculum', 'materials', 'journal']) {
+    if (isInsideDir(path.join(root, sub), resolved)) {
+      return '工作空间不能放在课程数据目录（curriculum、materials、journal）里'
+    }
+  }
+  if (topic) {
+    const own = defaultWorkspace(root, topic)
+    const wsRoot = path.join(root, 'workspaces')
+    if (isInsideDir(wsRoot, resolved) && !isInsideDir(own, resolved)) {
+      return '这个文件夹落在其他课程的工作空间里，请另选'
+    }
+  }
+  return null
+}
+
+async function prepareWorkspace(abs) {
+  const resolved = path.resolve(abs)
+  await mkdir(resolved, { recursive: true })
+  const st = await stat(resolved)
+  if (!st.isDirectory()) {
+    const e = new Error('工作空间路径不是文件夹')
+    e.status = 400
+    throw e
+  }
+  return resolved
+}
+
+/**
+ * 选择器返回绝对路径；手工粘贴也必须是绝对路径（~ 展开）。
+ * 相对路径会落到软件配置目录，直接拒绝。
+ */
+function normalizeWorkspaceInput(raw) {
+  let s = String(raw || '').trim()
+  if (s === '~') s = homedir()
+  else if (s.startsWith('~/') || s.startsWith('~\\')) s = path.join(homedir(), s.slice(2))
+  if (!path.isAbsolute(s)) {
+    const e = new Error('工作空间需要绝对路径，请用「选择」指定文件夹')
+    e.status = 400
+    throw e
+  }
+  return s
+}
+
+/**
+ * 确定课程工作空间。requested 非空则用用户指定的绝对路径（不随删课删除）；
+ * 否则沿用已保存的路径；都没有时用学习空间下 workspaces/<课程名>/（删课可一并删）。
+ */
+async function ensureCourseWorkspace(root, topic, state, requested) {
+  if (typeof requested === 'string' && requested.trim()) {
+    const abs = normalizeWorkspaceInput(requested)
+    const why = workspaceRejected(root, abs, topic)
+    if (why) { const e = new Error(why); e.status = 400; throw e }
+    return { workspace: await prepareWorkspace(abs), workspaceOwned: false }
+  }
+  if (state && state.workspace) {
+    const why = workspaceRejected(root, state.workspace, topic)
+    if (!why) {
+      try {
+        return {
+          workspace: await prepareWorkspace(state.workspace),
+          workspaceOwned: state.workspaceOwned === true,
+        }
+      } catch { /* 旧路径失效，落到默认目录 */ }
+    }
+  }
+  return { workspace: await prepareWorkspace(defaultWorkspace(root, topic)), workspaceOwned: true }
+}
+
 // ── 两段 seed 指令（联网话术同一处三元拼接，保证两段一致） ──────────
 
-/** 资料来源话术：按材料目录实际存在与否拼接，避免 AI 去找不存在的目录或误以为无源可教 */
-function sourceLine(topic, webSearch, hasMaterials) {
+/** 资料来源话术：给出绝对路径，避免会话 cwd 换到工作空间后相对路径找不到材料 */
+function sourceLine(topic, webSearch, hasMaterials, materialsDir) {
   if (hasMaterials) {
-    return `用户上传的材料在 materials/${topic}/ 目录下，先读原文再规划。${webSearch ? '材料不足时允许用网络搜索核实补充。' : '只允许使用用户上传的材料，禁止联网检索。'}`
+    return `用户上传的材料在「${materialsDir}」（也就是 materials/${topic}/）。先读原文再规划。${webSearch ? '材料不足时允许用网络搜索核实补充。' : '只允许使用用户上传的材料，禁止联网检索。'}`
   }
-  return `用户未上传材料（materials/${topic}/ 目录不存在或为空，这是正常情况，不必再查找或报错）。${webSearch ? '以网络搜索获取并核实教学资料。' : '以你已有知识教学，禁止联网检索；对没把握的关键事实，明确向我标注「未经核实」。'}`
+  return `用户未上传材料（「${materialsDir}」不存在或为空，这是正常情况，不必再查找或报错）。${webSearch ? '以网络搜索获取并核实教学资料。' : '以你已有知识教学，禁止联网检索；对没把握的关键事实，明确向我标注「未经核实」。'}`
+}
+
+/** 生成文件只许落在课程工作空间；learn_update 的 file 仍是相对学习空间根的路径 */
+function workspaceLine(topic, workspace) {
+  return `本课程的工作空间是「${workspace}」，也是当前会话的工作目录。代码、图表、练习、脚本等生成文件只写在这个目录里，不要写到软件配置目录或其他课程的目录，也不要删除工作空间以外的文件。learn_update 的 file 参数仍用相对学习空间根的路径（如 curriculum/${topic}/plan.md），不要改成工作空间里的路径。`
+}
+
+/** 未点名章节时按大纲；点名后直接教那一节 */
+function orderLine(topic, focusNode) {
+  if (!focusNode) {
+    return `然后严格按 curriculum/${topic}/plan.md 的「学习顺序」教学：从第一个未确认（\`[ ]\`/\`[!]\`）节点开始，已确认的跳过。`
+  }
+  return `用户指定本节学习节点「${focusNode}」。直接教这个节点，不要先把顺序更早的未学节点全部讲完。若它依赖尚未确认的前置，用一两句点明即可，然后进入该节点。`
 }
 
 /** 阶段一 seed：只摸底 + 生成 plan.md，不开教 */
-function seedPhase1(topic, goal, webSearch, hasMaterials) {
+function seedPhase1(topic, goal, webSearch, hasMaterials, materialsDir, workspace) {
   return `我开始了课程《${topic}》的摸底与学习计划生成${goal ? `（目标：${goal}）` : ''}。请先调用 learn_guide 获取完整教学方法，然后**只执行教学流程的前三步**：
-1. 确认资料来源：${sourceLine(topic, webSearch, hasMaterials)}
+1. 确认资料来源：${sourceLine(topic, webSearch, hasMaterials, materialsDir)}
 2. 出题定位：按 quiz 教学方法出摸底题，定位我的当前水平。
 3. 生成学习计划：综合目标和摸底结果，用 learn_update 的 save 把完整的 curriculum/${topic}/plan.md 重写（必须保持 frontmatter(topic/goal) + mermaid 依赖图(classDef done/doing/warn/todo + 节点:::类名) + 「## 学习顺序」checkbox 的格式）。
 
-**本阶段不要开始正式教学，不要讲解任何节点的内容。** 计划写入 plan.md 后，明确告诉我：「学习计划已生成，请在学习空间面板点击开始学习」。`
+**本阶段不要开始正式教学，不要讲解任何节点的内容。** 计划写入 plan.md 后，明确告诉我：「学习计划已生成，请在学习空间面板点击开始学习」。
+${workspaceLine(topic, workspace)}`
 }
 
-/** 阶段二 seed：按 plan.md 逐节点教学，每节点确认后必须写 study_log 与节点笔记 */
-function seedPhase2(topic, goal, webSearch, hasMaterials) {
-  return `我开始课程《${topic}》的正式学习${goal ? `（目标：${goal}）` : ''}。请先调用 learn_guide 获取教学方法，再调用 learn_status 查看进度，然后严格按 curriculum/${topic}/plan.md 的「学习顺序」教学：从第一个未确认（\`[ ]\`/\`[!]\`）节点开始，已确认的跳过。
+/** 阶段二 seed：按 plan.md 教学；focusNode 有值时改教用户点的那一节 */
+function seedPhase2(topic, goal, webSearch, hasMaterials, materialsDir, workspace, focusNode) {
+  return `我开始课程《${topic}》的正式学习${goal ? `（目标：${goal}）` : ''}。请先调用 learn_guide 获取教学方法，再调用 learn_status 查看进度，${orderLine(topic, focusNode)}
 每教完一个节点，依次：①向我确认掌握情况后才进入下一节点；②用 learn_update 的 save 更新 plan.md 中该节点的 checkbox 状态；③**必须**用 learn_update 的 study_log 把本节点摘要（知识点要点 + 我的掌握情况）写入学习记录；④发现我答错的题用 record_mistake 记错题；⑤**必须**维护该节点的教学笔记，顺序不可颠倒：**在输出该节点第一句讲解之前**，先用 learn_update 的 save 把笔记草稿写入 curriculum/${topic}/notes/<节点>.md（节点名含 : 等 Windows 文件名非法字符时改用节点 id 命名，如 html-basics.md；frontmatter 带 node/deps/date，正文为本节点要讲的要点提纲），然后才开始讲；我确认掌握后再 save 一次，把完整讲解（公式用 LaTeX）补进同一个文件。面板节点区按这个文件实时渲染，用户点开节点就要能看到教学内容——草稿没写就先别开口讲。
-资料来源：${sourceLine(topic, webSearch, hasMaterials)}`
+${PRESERVE_EXCERPT_LINE}
+资料来源：${sourceLine(topic, webSearch, hasMaterials, materialsDir)}
+${workspaceLine(topic, workspace)}`
 }
 
-// ── 计划成型检测 + 学习记录解析 ──────────────────
-
-const SKELETON_LABELS = ['无条件真理', '目标']
-/** 骨架 plan 签名：恰好两节点且标签为骨架对（/topic/create 与 init_topic 写入的初始骨架） */
-function isSkeletonPlan(nodes) {
-  return nodes.length === 2 && nodes.every(n => SKELETON_LABELS.includes(n.label))
+/** 轮次到顶后续接。hold=true 时用户消息紧跟在后面，先别自己开讲 */
+function seedContinuation(topic, goal, webSearch, hasMaterials, materialsDir, workspace, focusNode, tail, hold) {
+  const recent = tail && tail.length
+    ? `上一会话最近几句（只供衔接，不要照念）：\n${tail.map(m => `- ${m.role === 'user' ? '用户' : '老师'}：${m.text}`).join('\n')}`
+    : '上一会话没有可摘录的对话。'
+  const next = hold
+    ? '用户的下一条消息会马上进来，先不要开讲，等那条消息再回应。'
+    : '请直接接着未讲完的地方继续讲。'
+  return `【自动续接】课程《${topic}》${goal ? `（目标：${goal}）` : ''}的上一学习会话已达到轮次上限，这是新会话。请接着教，不要从头开课，已确认的节点不要重讲。${next}
+请先调用 learn_guide（如果还没有这套方法）和 learn_status，并阅读 curriculum/${topic}/plan.md。${orderLine(topic, focusNode)}
+笔记、checkbox、学习记录的写法与平时相同：讲解前先把笔记草稿 save 到 curriculum/${topic}/notes/<节点>.md。
+${PRESERVE_EXCERPT_LINE}
+资料来源：${sourceLine(topic, webSearch, hasMaterials, materialsDir)}
+${workspaceLine(topic, workspace)}
+${recent}`
 }
+
+/** 已有学习会话时，用户点了某一节：插一句转到该节点，不新开课 */
+function focusPrompt(focusNode) {
+  return `我选择现在学习这一节：「${focusNode}」。请直接教这个节点（先把笔记草稿写入对应 notes 文件，再开口讲）。不要先去讲顺序上更早的未学节点；缺的前置用一两句点明即可。`
+}
+
+// ── 学习记录解析 ──────────────────────────────────
 
 /** study-log.md → 条目数组（文件顺序，最早在前）；条目 = `## 日期 · 节点` + 要点/掌握行 */
 function parseStudyLog(text) {
@@ -492,21 +712,6 @@ function safeJoin(root, rel, allowedBases) {
 }
 
 // ── 导出报告（自包含 HTML）─────────────────────────
-
-/** 笔记文件名匹配：精确/清洗/归一化/节点 id/标签冒号前缀五级。
- *  Windows 文件名不能含 : 等字符，AI 会改用节点 id 命名（如 html-basics.md），
- *  而面板传来的是完整标签（html-basics: 控件是什么…），后两级兜住这种差异。 */
-function matchNoteFile(files, node, id) {
-  const stem = n => n.replace(/\.md$/i, '')
-  const norm = s => s.replace(/[\s\u3000（）()：:、，,。.\-—_/\\]/g, '')
-  const colonPrefix = String(node).split(/[:：]/)[0].trim()
-  return files.find(f =>
-    stem(f) === node
-    || stem(f) === node.replace(/[\\/:*?"<>|]/g, '-')
-    || norm(stem(f)) === norm(node)
-    || (id && (stem(f) === id || norm(stem(f)) === norm(id)))
-    || (colonPrefix && colonPrefix !== node && (stem(f) === colonPrefix || norm(stem(f)) === norm(colonPrefix)))) || null
-}
 
 /** 报告展示用标签清洗：<br/> 换行标记 → 「 · 」（源数据不动） */
 const reportLabel = s => String(s || '').replace(/<br\s*\/?>/gi, ' · ').replace(/\s{2,}/g, ' ').trim()
@@ -858,6 +1063,452 @@ const toolOutput = {
 
 export function apply(ctx, config) {
   const root = (config && config.root) || process.cwd()
+  /** sessionId → { cursor, turns }，避免每次轮询都把整段历史翻一遍 */
+  const turnCache = new Map()
+  const topicLocks = new Map()
+
+  const withTopicLock = (topic, fn) => {
+    const prev = topicLocks.get(topic) || Promise.resolve()
+    const run = prev.then(fn, fn)
+    topicLocks.set(topic, run.then(() => {}, () => {}))
+    return run
+  }
+
+  const materialsDirOf = topic => path.join(root, 'materials', topic)
+
+  async function courseContext(topic, state) {
+    let goal = ''
+    let plan = null
+    try {
+      plan = parsePlan(await readFile(path.join(root, 'curriculum', topic, 'plan.md'), 'utf8'))
+      goal = plan.goal || ''
+    } catch { /* 无 plan */ }
+    let hasMaterials = false
+    try { hasMaterials = (await readdir(materialsDirOf(topic))).length > 0 } catch { /* 无材料目录 */ }
+    const ws = await ensureCourseWorkspace(root, topic, state)
+    return { goal, plan, hasMaterials, materialsDir: materialsDirOf(topic), ...ws }
+  }
+
+  /** 把面板点的章节对齐到 plan 里的 checkbox 原文；对不上就 400 */
+  function matchFocus(plan, focus) {
+    const want = String(focus || '').trim()
+    if (!want) return null
+    if (!plan || isSkeletonPlan(plan.nodes)) {
+      const e = new Error('学习计划还没生成，不能选章节')
+      e.status = 400
+      throw e
+    }
+    const norm = s => String(s || '').replace(/<br\s*\/?>/gi, ' ').replace(/[\s\u3000（）()：:、，,。.\-—_]/g, '')
+    const nw = norm(want)
+    for (const n of plan.nodes) {
+      const label = n.checkbox || n.label || n.id
+      if (n.label === want || n.id === want || n.checkbox === want) return label
+      if (nw && (norm(n.label) === nw || norm(n.checkbox) === nw || norm(n.id) === nw)) return label
+    }
+    for (const line of plan.order || []) {
+      if (line === want || (nw && norm(line) === nw)) return line
+    }
+    const e = new Error(`找不到章节「${want}」`)
+    e.status = 400
+    throw e
+  }
+
+  async function readEvents(sessionId, beforeSeq) {
+    const req = { address: { kind: 'session', sessionId }, maxMessages: 200 }
+    if (beforeSeq !== undefined) req.beforeSeq = beforeSeq
+    return ctx.sessionController.events(req, AbortSignal.timeout(10000))
+  }
+
+  function turnEnds(records, afterSeq) {
+    let n = 0
+    let min = Infinity
+    for (const record of records || []) {
+      const ev = unwrapRecord(record)
+      if (!ev || typeof ev.seq !== 'number') continue
+      if (ev.seq < min) min = ev.seq
+      if (ev.type === 'turn/end' && (afterSeq == null || ev.seq > afterSeq)) n++
+    }
+    return { n, min }
+  }
+
+  async function countTurns(sessionId, latestPage) {
+    const records = latestPage && latestPage.records
+    const cursor = latestPage && typeof latestPage.cursor === 'number' ? latestPage.cursor : 0
+    const cached = turnCache.get(sessionId)
+    if (!records || !records.length) return cached ? cached.turns : 0
+    const latest = turnEnds(records)
+    if (cached && cached.cursor === cursor) return cached.turns
+    if (cached && Number.isFinite(latest.min) && latest.min <= cached.cursor) {
+      const turns = cached.turns + turnEnds(records, cached.cursor).n
+      turnCache.set(sessionId, { cursor, turns })
+      return turns
+    }
+    let turns = latest.n
+    let before = latest.min
+    let more = !!(latestPage && latestPage.hasMore)
+    for (let guard = 0; more && Number.isFinite(before) && before > 0 && guard < 25; guard++) {
+      let page
+      try { page = await readEvents(sessionId, before) } catch { break }
+      const part = turnEnds(page && page.records)
+      turns += part.n
+      if (!page || !page.hasMore || !Number.isFinite(part.min) || part.min >= before) break
+      before = part.min
+    }
+    turnCache.set(sessionId, { cursor, turns })
+    return turns
+  }
+
+  function transcriptTail(records) {
+    const msgs = mapEvents(records).messages.filter(m =>
+      (m.role === 'user' || m.role === 'assistant') && m.text &&
+      !(m.role === 'user' && (m.text.startsWith('【自动续接】') || m.text.startsWith('我开始'))))
+    return msgs.slice(-4).map(m => ({
+      role: m.role,
+      text: String(m.text).replace(/\s+/g, ' ').slice(0, 240),
+    }))
+  }
+
+  async function promptSession(sessionId, text) {
+    await ctx.sessionController.prompt({
+      sessionId,
+      requestId: cryptoRandomUUID(),
+      mode: 'queue',
+      content: [{ type: 'text', text }],
+    }, AbortSignal.timeout(15000))
+  }
+
+  /** 新建一相会话，cwd 固定为课程工作空间。continued 只影响阶段二标题 */
+  async function bindNewSession(topic, phase, state, seedText, continued) {
+    const info = await courseContext(topic, state)
+    const created = await ctx.sessionController.create({ cwd: info.workspace })
+    const sessionId = created.sessionId
+    const next = { ...state, workspace: info.workspace, workspaceOwned: info.workspaceOwned }
+    if (phase === 1) { next.phase = 1; next.phase1SessionId = sessionId }
+    else { next.phase = 2; next.phase2SessionId = sessionId }
+    await writeSessionState(path.join(root, 'curriculum', topic), next)
+    const session = ctx.sessions.get(sessionId)
+    const title = phase === 1 ? `摸底 · ${topic}` : (continued ? `学习 · ${topic} · 续` : `学习 · ${topic}`)
+    if (session) { try { ctx.sessionTitle.rename(session, title) } catch { /* 标题失败不阻塞 */ } }
+    if (phase === 2 && next.phase1SessionId && next.phase1SessionId !== sessionId) {
+      const s1 = ctx.sessions.get(next.phase1SessionId)
+      if (s1) { try { ctx.sessionTitle.rename(s1, `摸底 · ${topic}`) } catch { /* 同上 */ } }
+    }
+    const sel = await readModelSelection(root)
+    if (sel) {
+      try { await ctx.sessionController.selectModel({ sessionId, ...sel }, AbortSignal.timeout(8000)) }
+      catch (err) {
+        try { ctx.logger.warn(`learning-space: selectModel failed for ${sessionId}: ${String(err && err.message || err)}`) } catch { /* 无 logger */ }
+      }
+    }
+    try { await promptSession(sessionId, seedText(info)) } catch { /* 注入失败不阻塞打开会话 */ }
+    turnCache.delete(sessionId)
+    return { sessionId, state: next, info }
+  }
+
+  /** 阶段二轮次到顶：新开会话并种下续接指令。调用方需已持有 topic 锁 */
+  async function rotatePhase2(topic, state, focusNode, hold) {
+    let page = null
+    if (state.phase2SessionId) {
+      try { page = await readEvents(state.phase2SessionId) } catch { page = null }
+    }
+    const tail = page ? transcriptTail(page.records) : []
+    const created = await bindNewSession(topic, 2, state, info => seedContinuation(
+      topic, info.goal, state.webSearch, info.hasMaterials, info.materialsDir,
+      info.workspace, focusNode, tail, hold,
+    ), true)
+    if (state.phase2SessionId) turnCache.delete(state.phase2SessionId)
+    return created
+  }
+
+  // 资料解析：每个课程一条 setTimeout 链。settleTopic 只在 withTopicLock 内调用。
+  const ingestWatchers = new Map()
+
+  function stopIngestWatch(topic) {
+    const slot = ingestWatchers.get(topic)
+    if (!slot) return
+    slot.alive = false
+    if (slot.timer) clearTimeout(slot.timer)
+    ingestWatchers.delete(topic)
+  }
+
+  function watchIngest(topic) {
+    if (ingestWatchers.has(topic)) return
+    const slot = { alive: true, timer: null }
+    ingestWatchers.set(topic, slot)
+    const arm = () => {
+      if (!slot.alive) return
+      slot.timer = setTimeout(() => {
+        slot.timer = null
+        withTopicLock(topic, () => settleTopic(topic))
+          .then(out => {
+            if (!slot.alive) return
+            if (out && out.keep) arm()
+            else stopIngestWatch(topic)
+          })
+          .catch(err => {
+            try { ctx.logger.warn(`learning-space: ingest watch failed for ${topic}: ${String(err && err.message || err)}`) } catch { /* 无 logger */ }
+            if (!slot.alive) return
+            arm()
+          })
+      }, 3000)
+    }
+    arm()
+  }
+
+  function ingestFailed(ingest, message) {
+    return {
+      ...normalizeIngest(ingest),
+      status: 'error',
+      error: String(message || ''),
+      finishedAt: new Date().toISOString(),
+      retried: false,
+    }
+  }
+
+  /** 只允许 notes/ 下的单层 .md，或正好 inbox.md */
+  function allowedIngestRel(file) {
+    const norm = String(file || '').replace(/\\/g, '/')
+    if (!norm || norm.includes('..')) return false
+    if (norm === 'inbox.md') return true
+    if (!norm.startsWith('notes/')) return false
+    const base = norm.slice('notes/'.length)
+    return !!base && !base.includes('/') && base.endsWith('.md') && base !== '.md'
+  }
+
+  async function courseDirExists(topic) {
+    try {
+      const st = await stat(path.join(root, 'curriculum', topic))
+      return st.isDirectory()
+    } catch { return false }
+  }
+
+  /** 建解析会话。调用方需已持有 topic 锁。失败把 ingest 写成 error。 */
+  async function beginIngestSession(topic, state, plan, runningIngest) {
+    const topicDir = path.join(root, 'curriculum', topic)
+    const fail = async (ingest, err) => {
+      const error = String(err && err.message || err)
+      const next = ingestFailed(ingest, error)
+      await writeSessionState(topicDir, { ...state, ingest: next })
+      return { ok: false, httpStatus: 500, body: { ok: false, error }, ingest: next }
+    }
+    let info
+    try { info = await courseContext(topic, state) }
+    catch (err) { return fail(runningIngest, err) }
+    let sessionId
+    try {
+      const created = await ctx.sessionController.create({ cwd: info.workspace })
+      sessionId = created && created.sessionId
+      if (!sessionId) throw new Error('解析会话没有创建成功')
+    } catch (err) { return fail(runningIngest, err) }
+    const running = { ...normalizeIngest(runningIngest), status: 'running', sessionId }
+    const session = ctx.sessions.get(sessionId)
+    if (session) {
+      try { ctx.sessionTitle.rename(session, `资料解析 · ${topic}`) } catch { /* 标题失败不阻塞 */ }
+    }
+    const sel = await readModelSelection(root)
+    if (sel) {
+      try { await ctx.sessionController.selectModel({ sessionId, ...sel }, AbortSignal.timeout(8000)) }
+      catch (err) {
+        try { ctx.logger.warn(`learning-space: selectModel failed for ${sessionId}: ${String(err && err.message || err)}`) } catch { /* 无 logger */ }
+      }
+    }
+    try {
+      await promptSession(sessionId, ingestPrompt({
+        topic,
+        materialsDir: info.materialsDir,
+        files: running.files,
+        nodes: (plan && plan.nodes) || [],
+      }))
+    } catch (err) { return fail(running, err) }
+    await writeSessionState(topicDir, { ...state, ingest: running })
+    return { ok: true, httpStatus: 200, body: { ok: true, status: 'running', sessionId }, ingest: running }
+  }
+
+  /** 本批已经结束并落盘。pending 当作下一批；只有 action 为 start 才建会话，避免重复启动。 */
+  async function chainPending(topic, state, settled) {
+    const topicDir = path.join(root, 'curriculum', topic)
+    const normalized = normalizeIngest(settled)
+    await writeSessionState(topicDir, { ...state, ingest: normalized })
+    if (!normalized.pending.length) return normalized
+    let plan = null
+    try { plan = parsePlan(await readFile(path.join(topicDir, 'plan.md'), 'utf8')) } catch { plan = null }
+    let present = []
+    try { present = await readdir(materialsDirOf(topic)) } catch { present = [] }
+    const decision = decideIngestRequest({
+      plan, ingest: normalized, names: normalized.pending, present, now: Date.now(),
+    })
+    if (decision.action !== 'start' || !decision.ingest) return normalized
+    const started = await beginIngestSession(topic, state, plan, decision.ingest)
+    return started.ingest
+  }
+
+  async function readIngestTurn(sessionId) {
+    const mapPage = records => {
+      const events = []
+      for (const record of records || []) {
+        const ev = unwrapRecord(record)
+        if (!ev) continue
+        events.push({
+          type: ev.type,
+          seq: ev.seq,
+          text: ev.type === 'assistant/message'
+            ? textOf(ev.data && ev.data.message && ev.data.message.content)
+            : '',
+        })
+      }
+      return events
+    }
+    // 会话不存在才算丢失；超时或暂时读不到就继续等
+    const loadPage = async beforeSeq => {
+      try { return { page: await readEvents(sessionId, beforeSeq) } }
+      catch (err) {
+        if (isSessionNotFound(err)) return { lost: true }
+        return { wait: true }
+      }
+    }
+    const first = await loadPage()
+    if (first.lost) return { readable: false }
+    if (first.wait) return { readable: true, running: true, text: '' }
+    const page = first.page
+    let events = mapPage(page && page.records)
+    let reply = latestTurnReply(events)
+    const opened = turnEnds(page && page.records)
+    if (!reply.running && opened.n === 0) {
+      const older = []
+      let before = opened.min
+      let more = !!(page && page.hasMore)
+      for (let guard = 0; more && Number.isFinite(before) && before > 0 && guard < 25; guard++) {
+        const prev = await loadPage(before)
+        if (prev.lost) return { readable: false }
+        if (prev.wait) return { readable: true, running: true, text: '' }
+        older.unshift(mapPage(prev.page && prev.page.records))
+        const part = turnEnds(prev.page && prev.page.records)
+        if (!prev.page || !prev.page.hasMore || !Number.isFinite(part.min) || part.min >= before) break
+        before = part.min
+      }
+      if (older.length) events = older.flat().concat(events)
+      reply = latestTurnReply(events)
+    }
+    return { readable: true, running: reply.running, text: reply.text }
+  }
+
+  async function applyIngestResult(topic, state, parsed) {
+    const topicDir = path.join(root, 'curriculum', topic)
+    let plan = null
+    try { plan = parsePlan(await readFile(path.join(topicDir, 'plan.md'), 'utf8')) } catch { plan = null }
+    const noteFiles = []
+    const unreadableNotes = new Set()
+    let notesUnlisted = false
+    const notesDir = path.join(topicDir, 'notes')
+    let noteNames = []
+    try { noteNames = await readdir(notesDir) }
+    catch (err) {
+      // 目录不存在才当空；列不出来就不能按空目录覆盖笔记
+      if (err.code === 'ENOENT') noteNames = []
+      else notesUnlisted = true
+    }
+    if (!notesUnlisted) {
+      for (const name of noteNames) {
+        if (!name.endsWith('.md')) continue
+        try { noteFiles.push({ name, content: await readFile(path.join(notesDir, name), 'utf8') }) }
+        catch { unreadableNotes.add(name) }
+      }
+    }
+    let inbox = ''
+    let inboxUnreadable = false
+    try { inbox = await readFile(path.join(topicDir, 'inbox.md'), 'utf8') }
+    catch (err) {
+      if (err.code === 'ENOENT') inbox = ''
+      else inboxUnreadable = true
+    }
+    const built = buildIngestWrites({
+      plan, noteFiles, inbox, parsed, files: state.ingest.files,
+      date: new Date().toISOString().slice(0, 10),
+    })
+    const failedLabels = []
+    const failedKeys = new Set()
+    const failWrite = (label, noteKey) => {
+      failedLabels.push(label)
+      if (noteKey) failedKeys.add(noteKey)
+    }
+    for (const w of built.writes || []) {
+      const label = w.file === 'inbox.md' ? 'inbox.md' : (w.noteKey || String(w.file || ''))
+      if (!allowedIngestRel(w.file)) { failWrite(label, w.noteKey); continue }
+      const norm = String(w.file).replace(/\\/g, '/')
+      const base = norm === 'inbox.md' ? '' : path.basename(norm)
+      if (base && (notesUnlisted || unreadableNotes.has(base))) { failWrite(label, w.noteKey); continue }
+      if (norm === 'inbox.md' && inboxUnreadable) { failWrite(label, w.noteKey); continue }
+      try {
+        const abs = norm === 'inbox.md'
+          ? path.join(topicDir, 'inbox.md')
+          : path.join(topicDir, 'notes', base)
+        await mkdir(path.dirname(abs), { recursive: true })
+        await writeFile(abs, typeof w.content === 'string' ? w.content : '', 'utf8')
+      } catch { failWrite(label, w.noteKey) }
+    }
+    const done = {
+      ...normalizeIngest(state.ingest),
+      status: 'done',
+      finishedAt: new Date().toISOString(),
+      error: failedLabels.length ? `写入失败：${failedLabels.join('、')}` : '',
+      applied: (built.applied || []).filter(key => !failedKeys.has(key)),
+      unmatched: built.unmatched,
+      retried: false,
+    }
+    return chainPending(topic, state, done)
+  }
+
+  /** 收尾一轮解析。调用方需已持有 topic 锁，这里不再加锁。 */
+  async function settleTopic(topic) {
+    const topicDir = path.join(root, 'curriculum', topic)
+    const state = await readSessionState(topicDir)
+    const now = Date.now()
+    let turn = { readable: true, running: false, text: '' }
+    if (state.ingest.status === 'running') {
+      turn = state.ingest.sessionId
+        ? await readIngestTurn(state.ingest.sessionId)
+        : { readable: false }
+    }
+    const decision = decideSettle({ ingest: state.ingest, now, turn })
+    if (decision.action === 'none') return { keep: false, ingest: state.ingest }
+    if (decision.action === 'wait') return { keep: true, ingest: state.ingest }
+    if (decision.action === 'timeout') {
+      const sessionId = state.ingest.sessionId
+      if (sessionId && typeof ctx.sessionController.cancel === 'function') {
+        try { await ctx.sessionController.cancel({ sessionId }, AbortSignal.timeout(8000)) }
+        catch { /* 忽略取消失败 */ }
+      }
+      const ingest = await chainPending(topic, state, decision.ingest)
+      return { keep: ingest.status === 'running', ingest }
+    }
+    if (decision.action === 'lost') {
+      const sessionId = state.ingest.sessionId
+      if (sessionId && typeof ctx.sessionController.cancel === 'function') {
+        try { await ctx.sessionController.cancel({ sessionId }, AbortSignal.timeout(8000)) }
+        catch { /* 忽略取消失败 */ }
+      }
+      const ingest = await chainPending(topic, state, decision.ingest)
+      return { keep: ingest.status === 'running', ingest }
+    }
+    if (decision.action === 'invalid') {
+      const ingest = await chainPending(topic, state, decision.ingest)
+      return { keep: ingest.status === 'running', ingest }
+    }
+    if (decision.action === 'retry') {
+      await writeSessionState(topicDir, { ...state, ingest: decision.ingest })
+      try { await promptSession(decision.ingest.sessionId, retryPrompt()) }
+      catch (err) {
+        const ingest = await chainPending(topic, state, ingestFailed(decision.ingest, err && err.message || err))
+        return { keep: ingest.status === 'running', ingest }
+      }
+      return { keep: true, ingest: decision.ingest }
+    }
+    if (decision.action === 'apply') {
+      const ingest = await applyIngestResult(topic, state, decision.json)
+      return { keep: ingest.status === 'running', ingest }
+    }
+    return { keep: state.ingest.status === 'running', ingest: state.ingest }
+  }
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
@@ -884,8 +1535,8 @@ export function apply(ctx, config) {
           if (!validTopic(topic)) { send(400, { ok: false, error: '课程名不合法' }); return }
           try { await readFile(path.join(root, 'curriculum', topic, 'plan.md'), 'utf8') }
           catch { send(404, { ok: false, error: `课程「${topic}」不存在` }); return }
-          if (!files.length) { send(400, { ok: false, error: '缺少文件字段 file' }); return }
-          // 先全量校验（扩展名 / 单文件大小 / 课程总量），任一违规则整个请求拒绝，不落半批
+          if (!files.length) { send(400, { ok: false, error: '添加资料失败：没有收到文件' }); return }
+          // 逐个校验后写入：一个文件不合法不影响同批里其它文件
           const mdir = path.join(root, 'materials', topic)
           let existing = 0
           try {
@@ -893,32 +1544,82 @@ export function apply(ctx, config) {
               try { existing += (await stat(path.join(mdir, f))).size } catch { /* 忽略 */ }
             }
           } catch { /* 目录尚不存在 */ }
-          let incoming = 0
+          const saved = []
+          const errors = []
+          let used = existing
+          await mkdir(mdir, { recursive: true })
           for (const f of files) {
-            const clean = cleanMaterialName(f.filename)
-            const dot = clean.lastIndexOf('.')
-            const ext = dot > 0 ? clean.slice(dot + 1).toLowerCase() : ''
-            if (!MATERIAL_EXTS.has(ext)) {
-              send(400, { ok: false, error: `文件类型不允许: .${ext || clean}` }); return
+            let clean
+            try { clean = cleanMaterialName(f.filename) }
+            catch (err) { errors.push(String(err && err.message || err)); continue }
+            const ext = materialExt(clean)
+            if (BLOCKED_MATERIAL_EXTS.has(ext)) {
+              errors.push(`「${clean}」是可执行文件，不能作为资料`)
+              continue
             }
             if (f.data.length > MAX_FILE_SIZE) {
-              send(413, { ok: false, error: `文件「${clean}」超过单文件 20MB 上限` }); return
+              errors.push(`「${clean}」超过单文件 80MB 上限`)
+              continue
             }
-            incoming += f.data.length
-          }
-          if (existing + incoming > MAX_TOPIC_TOTAL) {
-            send(413, { ok: false, error: '课程材料总大小超过 200MB' }); return
-          }
-          // 全量校验通过后统一写盘；同名冲突加序号
-          await mkdir(mdir, { recursive: true })
-          const saved = []
-          for (const f of files) {
-            const clean = cleanMaterialName(f.filename)
+            if (used + f.data.length > MAX_TOPIC_TOTAL) {
+              errors.push(`「${clean}」放进去会让这门课的材料超过 200MB`)
+              continue
+            }
             const finalName = await dedupeName(mdir, clean)
             await writeFile(path.join(mdir, finalName), f.data)
+            used += f.data.length
             saved.push({ name: finalName, size: f.data.length })
           }
-          send(200, { ok: true, files: saved })
+          if (!saved.length) {
+            send(400, { ok: false, error: `添加资料失败：${errors.join('；') || '没有可保存的文件'}` })
+            return
+          }
+          send(200, { ok: true, files: saved, errors })
+          return
+        }
+        // 资料解析：POST 启动或排队；GET 收尾一次并返回当前 ingest
+        if (req.method === 'POST' && url.pathname === '/api/learning-space/materials/ingest') {
+          const body = await readBody(req)
+          const topic = body && typeof body === 'object' ? body.topic : ''
+          const names = body && typeof body === 'object' ? body.files : undefined
+          if (!validTopic(topic)) { send(400, { ok: false, error: 'invalid topic' }); return }
+          const result = await withTopicLock(topic, async () => {
+            if (!await courseDirExists(topic)) {
+              return { httpStatus: 404, body: { ok: false, error: '课程不存在' }, watch: false }
+            }
+            const topicDir = path.join(root, 'curriculum', topic)
+            let plan = null
+            try { plan = parsePlan(await readFile(path.join(topicDir, 'plan.md'), 'utf8')) } catch { plan = null }
+            let present = []
+            try { present = await readdir(materialsDirOf(topic)) } catch { present = [] }
+            const state = await readSessionState(topicDir)
+            const decision = decideIngestRequest({
+              plan, ingest: state.ingest, names, present, now: Date.now(),
+            })
+            if (decision.action === 'start') {
+              const started = await beginIngestSession(topic, state, plan, decision.ingest)
+              return { httpStatus: started.httpStatus, body: started.body, watch: started.ok }
+            }
+            if (decision.ingest) await writeSessionState(topicDir, { ...state, ingest: decision.ingest })
+            const current = normalizeIngest(decision.ingest || state.ingest)
+            return {
+              httpStatus: decision.httpStatus,
+              body: decision.body,
+              watch: current.status === 'running',
+            }
+          })
+          if (result.watch) watchIngest(topic)
+          send(result.httpStatus, result.body)
+          return
+        }
+        if (req.method === 'GET' && url.pathname === '/api/learning-space/materials/ingest') {
+          const topic = url.searchParams.get('topic') || ''
+          if (!validTopic(topic)) { send(400, { ok: false, error: 'invalid topic' }); return }
+          if (!await courseDirExists(topic)) { send(404, { ok: false, error: '课程不存在' }); return }
+          const settled = await withTopicLock(topic, () => settleTopic(topic))
+          if (settled.keep) watchIngest(topic)
+          else stopIngestWatch(topic)
+          send(200, { ok: true, ingest: settled.ingest })
           return
         }
         if (req.method === 'GET' && url.pathname === '/api/learning-space/overview') {
@@ -933,7 +1634,16 @@ export function apply(ctx, config) {
           let error = null
           try { catalog = await ctx.sessionController.modelCatalog() }
           catch (err) { error = `模型目录暂不可用: ${String(err && err.message || err)}` }
-          send(200, { ok: true, catalog, saved, error })
+          send(200, { ok: true, catalog, saved, error, turnLimit: await readTurnLimit(root) })
+          return
+        }
+        // 讲课轮次上限：到顶后自动新开会话再续。4–80，默认 16
+        if (req.method === 'POST' && url.pathname === '/api/learning-space/settings/turns') {
+          const { turnLimit } = await readBody(req)
+          const n = clampTurnLimit(turnLimit)
+          if (!n) { send(400, { ok: false, error: '轮次上限需为 4 到 80 的整数' }); return }
+          await writeSpaceConfig(root, { turnLimit: n })
+          send(200, { ok: true, turnLimit: n })
           return
         }
         // 模型设置保存：写 .learning-space.json；可选 applyToTopic 立即应用到该课程 phase2（无则 phase1）会话，
@@ -974,61 +1684,64 @@ export function apply(ctx, config) {
         }
         // 开始/继续某课程的学习会话（分相）：phase=1 摸底会话「摸底 · X」，phase=2 学习会话「学习 · X」
         // 有绑定直接返回（幂等）：冷会话由宿主 prompt/events 按需恢复，不重发 seed；
-        // 新建仅两入口：对应 phase 无绑定，或失效绑定显式 rebind:true（只重建该 phase 的会话）。
+        // 新建入口：对应 phase 无绑定，失效绑定显式 rebind:true，或点了某一节（focusNode）。
+        // 会话 cwd 用课程工作空间，不再落在软件配置目录。
         if (req.method === 'POST' && url.pathname === '/api/learning-space/session/start') {
-          const { topic, rebind, phase: phaseParam } = await readBody(req)
-          if (!topic || typeof topic !== 'string' || topic.includes('..') || topic.includes('/')) {
-            send(400, { ok: false, error: 'invalid topic' }); return
-          }
+          const { topic, rebind, phase: phaseParam, focusNode } = await readBody(req)
+          if (!validTopic(topic)) { send(400, { ok: false, error: 'invalid topic' }); return }
           const topicDir = path.join(root, 'curriculum', topic)
-          const state = await readSessionState(topicDir)
-          const phase = resolvePhase(state, phaseParam)
-          let sessionId = phaseSessionId(state, phase)
-          if (!sessionId || rebind === true) {
-            const created = await ctx.sessionController.create({ cwd: root })
-            sessionId = created.sessionId
-            const next = { ...state }
-            if (phase === 1) { next.phase = 1; next.phase1SessionId = sessionId }
-            else { next.phase = 2; next.phase2SessionId = sessionId }
-            await writeSessionState(topicDir, next)
-            const session = ctx.sessions.get(sessionId)
-            if (session) {
-              try { ctx.sessionTitle.rename(session, phase === 1 ? `摸底 · ${topic}` : `学习 · ${topic}`) } catch { /* 标题失败不阻塞 */ }
+          const out = await withTopicLock(topic, async () => {
+            const state = await readSessionState(topicDir)
+            const phase = focusNode ? 2 : resolvePhase(state, phaseParam)
+            let sessionId = phaseSessionId(state, phase)
+            let focusLabel = null
+            if (focusNode) {
+              let plan = null
+              try { plan = parsePlan(await readFile(path.join(topicDir, 'plan.md'), 'utf8')) } catch { plan = null }
+              focusLabel = matchFocus(plan, focusNode)
             }
-            // 点开始学习时，把阶段一摸底会话改名归位「摸底 · X」（旧数据可能叫「学习 · X」）
-            if (phase === 2 && next.phase1SessionId && next.phase1SessionId !== sessionId) {
-              const s1 = ctx.sessions.get(next.phase1SessionId)
-              if (s1) { try { ctx.sessionTitle.rename(s1, `摸底 · ${topic}`) } catch { /* 同上 */ } }
+            if (!sessionId || rebind === true) {
+              const bound = await bindNewSession(topic, phase, state, info => (
+                phase === 1
+                  ? seedPhase1(topic, info.goal, state.webSearch, info.hasMaterials, info.materialsDir, info.workspace)
+                  : seedPhase2(topic, info.goal, state.webSearch, info.hasMaterials, info.materialsDir, info.workspace, focusLabel)
+              ), false)
+              return { sessionId: bound.sessionId, phase, focusNode: focusLabel }
             }
-            // 应用已保存的模型选择（无 .learning-space.json / model:null 时跳过，行为与现状一致）
-            const sel = await readModelSelection(root)
-            if (sel) {
-              try {
-                await ctx.sessionController.selectModel(
-                  { sessionId, ...sel }, AbortSignal.timeout(8000))
-              } catch (err) {
-                // 失败不阻塞：会话退回宿主默认模型，仅记 warn
-                try { ctx.logger.warn(`learning-space: selectModel failed for ${sessionId}: ${String(err && err.message || err)}`) } catch { /* 无 logger */ }
+            if (focusLabel) {
+              const limit = await readTurnLimit(root)
+              let page = null
+              try { page = await readEvents(sessionId) } catch { page = null }
+              const running = page ? mapEvents(page.records).running : false
+              const turns = page ? await countTurns(sessionId, page) : 0
+              if (!running && turns >= limit) {
+                const rotated = await rotatePhase2(topic, state, focusLabel, false)
+                return { sessionId: rotated.sessionId, phase, focusNode: focusLabel, rotated: true }
               }
+              await promptSession(sessionId, focusPrompt(focusLabel))
             }
-            // 唤醒：按 phase 注入对应 seed（联网开关取当时值，指令级生效）
-            let goal = ''
-            try { goal = parsePlan(await readFile(path.join(topicDir, 'plan.md'), 'utf8')).goal } catch { /* 无 plan */ }
-            let hasMaterials = false
-            try { hasMaterials = (await readdir(path.join(root, 'materials', topic))).length > 0 } catch { /* 无材料目录 */ }
-            const seed = phase === 1
-              ? seedPhase1(topic, goal, state.webSearch, hasMaterials)
-              : seedPhase2(topic, goal, state.webSearch, hasMaterials)
-            try {
-              await ctx.sessionController.prompt({
-                sessionId,
-                requestId: cryptoRandomUUID(),
-                mode: 'queue',
-                content: [{ type: 'text', text: seed }],
-              }, AbortSignal.timeout(15000))
-            } catch (err) { /* 注入失败不阻塞打开会话，用户进去后 AI 仍可用工具 */ }
-          }
-          send(200, { ok: true, sessionId, phase })
+            return { sessionId, phase, focusNode: focusLabel }
+          })
+          send(200, { ok: true, ...out })
+          return
+        }
+        // 阶段二轮次到顶：空闲时新开会话并让它接着讲。未到上限或还在跑则原样返回
+        if (req.method === 'POST' && url.pathname === '/api/learning-space/session/continue') {
+          const { topic } = await readBody(req)
+          if (!validTopic(topic)) { send(400, { ok: false, error: 'invalid topic' }); return }
+          const out = await withTopicLock(topic, async () => {
+            const state = await readSessionState(path.join(root, 'curriculum', topic))
+            const sessionId = state.phase2SessionId
+            if (!sessionId) { const e = new Error('还没有学习会话'); e.status = 409; throw e }
+            const limit = await readTurnLimit(root)
+            const page = await readEvents(sessionId)
+            const running = mapEvents(page.records).running
+            const turns = await countTurns(sessionId, page)
+            if (running || turns < limit) return { sessionId, rotated: false, turns, turnLimit: limit }
+            const rotated = await rotatePhase2(topic, state, null, false)
+            return { sessionId: rotated.sessionId, rotated: true, turns: 0, turnLimit: limit }
+          })
+          send(200, { ok: true, ...out })
           return
         }
         // 内嵌对话窗：读会话历史消息（events 冷安全，不激活会话）；按 phase 路由到对应会话
@@ -1069,9 +1782,15 @@ export function apply(ctx, config) {
           const messages = afterSeq === null ? annotated.messages : annotated.messages.filter(m => m.seq > afterSeq)
           const toolUpdates = (afterSeq === null ? mapped.toolUpdates : mapped.toolUpdates.filter(u => u.seq > afterSeq))
             .map(u => ({ callId: u.callId, state: u.state }))
+          let turns = null
+          const turnLimit = phase === 2 ? await readTurnLimit(root) : null
+          if (phase === 2) {
+            try { turns = await countTurns(sessionId, page) } catch { turns = null }
+          }
           send(200, {
             ok: true, sessionId, cursor, running: mapped.running,
             hasMore: !!(page && page.hasMore), messages, toolUpdates,
+            turns, turnLimit,
           })
           return
         }
@@ -1081,33 +1800,53 @@ export function apply(ctx, config) {
           if (!validTopic(topic)) { send(400, { ok: false, error: 'invalid topic' }); return }
           if (!text || typeof text !== 'string') { send(400, { ok: false, error: 'empty text' }); return }
           if (text.length > 8000) { send(400, { ok: false, error: 'text too long' }); return }
-          const state = await readSessionState(path.join(root, 'curriculum', topic))
-          const phase = resolvePhase(state, phaseParam)
-          const sessionId = phaseSessionId(state, phase)
-          if (!sessionId) { send(409, { ok: false, error: 'session gone, start first' }); return }
-          // ask_user_question 待作答时回合挂在工具调用上，queue 的回复要等超时才执行：
-          // 客户端带上它看到的待答 callId，这里核实后先入 inbox 再 cancel 当前回合，
-          // cancel 不丢 inbox，回复随即开新回合执行（模型收到 ASK_ABORTED + 用户回复）
-          let cancelStalledAsk = false
-          if (typeof askCallId === 'string' && askCallId) {
-            try {
-              const page = await ctx.sessionController.events(
-                { address: { kind: 'session', sessionId }, maxMessages: 200 },
-                AbortSignal.timeout(10000),
-              )
-              cancelStalledAsk = mapEvents(page && page.records).messages.some(
-                m => m.role === 'tool' && m.callId === askCallId && m.state === 'running')
-            } catch { cancelStalledAsk = false }
-          }
-          // 冷会话（DSH 重启后 ctx.sessions 里没有）也直接投递：prompt 会先恢复会话
-          try {
+          const out = await withTopicLock(topic, async () => {
+            let state = await readSessionState(path.join(root, 'curriculum', topic))
+            const phase = resolvePhase(state, phaseParam)
+            let sessionId = phaseSessionId(state, phase)
+            if (!sessionId) { const e = new Error('session gone, start first'); e.status = 409; throw e }
+            let rotated = false
+            // 阶段二已到轮次上限且当前空闲：先新开会话再把这句送进去，避免继续堆在旧上下文上
+            if (phase === 2) {
+              const limit = await readTurnLimit(root)
+              let page = null
+              try { page = await readEvents(sessionId) }
+              catch (err) {
+                if (isSessionNotFound(err)) { const e = new Error('session gone, start first'); e.status = 409; throw e }
+                throw err
+              }
+              const running = mapEvents(page.records).running
+              const turns = await countTurns(sessionId, page)
+              if (!running && turns >= limit) {
+                const next = await rotatePhase2(topic, state, null, true)
+                sessionId = next.sessionId
+                state = next.state
+                rotated = true
+              }
+            }
+            // ask_user_question 待作答时回合挂在工具调用上，queue 的回复要等超时才执行：
+            // 客户端带上它看到的待答 callId，这里核实后先入 inbox 再 cancel 当前回合，
+            // cancel 不丢 inbox，回复随即开新回合执行（模型收到 ASK_ABORTED + 用户回复）
+            let cancelStalledAsk = false
+            if (!rotated && typeof askCallId === 'string' && askCallId) {
+              try {
+                const page = await readEvents(sessionId)
+                cancelStalledAsk = mapEvents(page && page.records).messages.some(
+                  m => m.role === 'tool' && m.callId === askCallId && m.state === 'running')
+              } catch { cancelStalledAsk = false }
+            }
             const requestId = cryptoRandomUUID()
-            await ctx.sessionController.prompt({
-              sessionId,
-              requestId,
-              mode: 'queue',
-              content: [{ type: 'text', text }],
-            }, AbortSignal.timeout(15000))
+            try {
+              await ctx.sessionController.prompt({
+                sessionId,
+                requestId,
+                mode: 'queue',
+                content: [{ type: 'text', text }],
+              }, AbortSignal.timeout(15000))
+            } catch (err) {
+              if (isSessionNotFound(err)) { const e = new Error('session gone, start first'); e.status = 409; throw e }
+              throw err
+            }
             if (cancelStalledAsk && typeof ctx.sessionController.cancel === 'function') {
               try {
                 await ctx.sessionController.cancel({ sessionId }, AbortSignal.timeout(8000))
@@ -1115,11 +1854,9 @@ export function apply(ctx, config) {
                 try { ctx.logger.warn(`learning-space: cancel stalled ask failed for ${sessionId}: ${String(err && err.message || err)}`) } catch { /* 无 logger */ }
               }
             }
-            send(200, { ok: true, requestId })
-          } catch (err) {
-            if (isSessionNotFound(err)) { send(409, { ok: false, error: 'session gone, start first' }); return }
-            send(500, { ok: false, error: String(err && err.message || err) })
-          }
+            return { requestId, sessionId, rotated }
+          })
+          send(200, { ok: true, ...out })
           return
         }
         // 答题历史：quiz.md 按标记解析为记录数组（倒序，全量返回）
@@ -1134,9 +1871,11 @@ export function apply(ctx, config) {
           const { topic, enabled } = await readBody(req)
           if (!validTopic(topic)) { send(400, { ok: false, error: 'invalid topic' }); return }
           const topicDir = path.join(root, 'curriculum', topic)
-          const state = await readSessionState(topicDir)
           const on = enabled !== false && enabled !== 'false'
-          await writeSessionState(topicDir, { ...state, webSearch: on })
+          await withTopicLock(topic, async () => {
+            const state = await readSessionState(topicDir)
+            await writeSessionState(topicDir, { ...state, webSearch: on })
+          })
           send(200, { ok: true, webSearch: on })
           return
         }
@@ -1170,30 +1909,59 @@ export function apply(ctx, config) {
         }
         // 面板新建课程：建骨架后即可开始学习会话
         if (req.method === 'POST' && url.pathname === '/api/learning-space/topic/create') {
-          const { topic, goal } = await readBody(req)
+          const { topic, goal, workspace } = await readBody(req)
           if (!topic || typeof topic !== 'string' || /[\\/:*?"<>|]/.test(topic) || topic.startsWith('_') || topic.length > 60) {
             send(400, { ok: false, error: '课程名不合法（1-60 字，不能含特殊字符）' }); return
           }
           const dir = path.join(root, 'curriculum', topic)
           try { await readdir(dir); send(409, { ok: false, error: `课程「${topic}」已存在` }); return } catch { /* 不存在，继续 */ }
+          const ws = await ensureCourseWorkspace(root, topic, emptySessionState(), workspace)
           await mkdir(path.join(dir, 'notes'), { recursive: true })
           const plan = `---\ntopic: ${topic}\ngoal: ${goal || ''}\n---\n\n` +
             `# ${topic} · 依赖图\n\n\`\`\`mermaid\nflowchart BT\n  classDef done fill:#3E6B4F,color:#FAF7F0\n  classDef doing fill:#3D5A80,color:#FAF7F0\n  classDef warn fill:#B5432E,color:#FAF7F0\n  classDef todo fill:#FAF7F0,color:#6E6A60,stroke:#9A968C,stroke-dasharray:4 3\n\n  根节点["无条件真理"]:::todo --> 目标["目标"]:::todo\n\`\`\`\n\n## 学习顺序\n\n- [ ] 无条件真理\n- [ ] 目标\n`
           await writeFile(path.join(dir, 'plan.md'), plan, 'utf8')
           await writeFile(path.join(dir, 'mistakes.md'), '# 错题本\n', 'utf8')
-          send(200, { ok: true })
+          await writeSessionState(dir, {
+            ...emptySessionState(), workspace: ws.workspace, workspaceOwned: ws.workspaceOwned,
+          })
+          send(200, { ok: true, workspace: ws.workspace, workspaceOwned: ws.workspaceOwned })
           return
         }
-        // 删除课程：递归删 curriculum/<topic> 与 materials/<topic>（学习会话保留在 DSH 会话列表，可手动归档）
+        // 给已有课程指定工作空间：只影响之后新开的会话，不改当前会话的 cwd，也不搬已有文件
+        if (req.method === 'POST' && url.pathname === '/api/learning-space/topic/workspace') {
+          const { topic, workspace } = await readBody(req)
+          if (!validTopic(topic)) { send(400, { ok: false, error: '课程名不合法' }); return }
+          if (typeof workspace !== 'string' || !workspace.trim()) {
+            send(400, { ok: false, error: '请选择一个文件夹' }); return
+          }
+          const topicDir = path.join(root, 'curriculum', topic)
+          try { await readFile(path.join(topicDir, 'plan.md'), 'utf8') }
+          catch { send(404, { ok: false, error: `课程「${topic}」不存在` }); return }
+          const state = await readSessionState(topicDir)
+          const ws = await ensureCourseWorkspace(root, topic, state, workspace)
+          await withTopicLock(topic, async () => {
+            const fresh = await readSessionState(topicDir)
+            await writeSessionState(topicDir, { ...fresh, workspace: ws.workspace, workspaceOwned: false })
+          })
+          send(200, { ok: true, workspace: ws.workspace, workspaceOwned: false })
+          return
+        }
+        // 删除课程：递归删 curriculum/<topic> 与 materials/<topic>。
+        // 用户自己选的工作空间不动；自动建在 workspaces/<课程名> 的目录一并删。
+        // 学习会话保留在 DSH 会话列表，可手动归档。
         if (req.method === 'POST' && url.pathname === '/api/learning-space/topic/delete') {
           const { topic } = await readBody(req)
           if (!validTopic(topic)) { send(400, { ok: false, error: '课程名不合法' }); return }
           const topicDir = path.join(root, 'curriculum', topic)
-          // 只删真实课程目录（必须有 plan.md），防止误删/路径逃逸
           try { await readFile(path.join(topicDir, 'plan.md'), 'utf8') }
           catch { send(404, { ok: false, error: `课程「${topic}」不存在` }); return }
+          const state = await readSessionState(topicDir)
           await rm(topicDir, { recursive: true, force: true })
           await rm(path.join(root, 'materials', topic), { recursive: true, force: true })
+          if (state.workspaceOwned && state.workspace &&
+            isInsideDir(path.join(root, 'workspaces'), state.workspace)) {
+            await rm(state.workspace, { recursive: true, force: true })
+          }
           send(200, { ok: true })
           return
         }
@@ -1339,8 +2107,23 @@ export function apply(ctx, config) {
         }
         if (args.action === 'save') {
           const abs = safeJoin(root, args.file, ['curriculum', 'journal'])
-          await mkdir(path.dirname(abs), { recursive: true })
-          await writeFile(abs, args.content ?? '', 'utf8')
+          const norm = String(args.file).replace(/\\/g, '/')
+          const courseFile = /^curriculum\/([^/]+)\/(?:notes\/[^/]+\.md|inbox\.md)$/.exec(norm)
+          if (courseFile) {
+            await withTopicLock(courseFile[1], async () => {
+              await mkdir(path.dirname(abs), { recursive: true })
+              let existing = ''
+              try { existing = await readFile(abs, 'utf8') }
+              catch (err) {
+                if (err.code === 'ENOENT') existing = ''
+                else throw err
+              }
+              await writeFile(abs, preserveExcerpts(existing, args.content ?? ''), 'utf8')
+            })
+          } else {
+            await mkdir(path.dirname(abs), { recursive: true })
+            await writeFile(abs, args.content ?? '', 'utf8')
+          }
           return { text: `已写入 ${args.file}` }
         }
         if (args.action === 'record_mistake') {
@@ -1378,4 +2161,11 @@ export function apply(ctx, config) {
       }
     },
   }))
+
+  // 启动时只给仍在 running 的课挂观察者，不在 listTopics 里收尾
+  listTopics(root).then(topics => {
+    for (const topic of topics) {
+      if (topic.ingest && topic.ingest.status === 'running') watchIngest(topic.name)
+    }
+  }).catch(() => { /* 启动扫描失败不阻塞插件 */ })
 }
