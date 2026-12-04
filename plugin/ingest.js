@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer'
+import path from 'node:path'
 
 export const SKELETON_LABELS = ['无条件真理', '目标']
 export const INBOX_PREVIEW_BYTES = 20 * 1024
@@ -226,6 +227,74 @@ export function mergeNames(existing, extra) {
     out.push(name)
   }
   return out
+}
+
+export const INGEST_TIMEOUT_MS = 10 * 60 * 1000
+export const PRESERVE_EXCERPT_LINE = '保存节点笔记时，文件里已有的每一个「## 资料摘录」段落必须原样保留，不能在重写全文时删掉。'
+
+export function ingestPrompt({ topic, materialsDir, files, nodes }) {
+  const paths = (files || []).map(name => path.join(materialsDir, name))
+  const labels = (nodes || []).map(node => `- ${node.label || node.id}`).join('\n')
+  return `【资料解析】课程《${topic}》刚导入了新资料。请只读这些文件：\n${paths.join('\n')}\n并只把 plan.md 当作节点名单来读，节点有：\n${labels}\n不调用 learn_update，不改任何文件，不讲课，不改 checkbox。最后一条回复只能是一个 JSON 对象，形状为 {"nodes":[{"label":"","source":"","points":[""]}],"unmatched":[{"source":"","why":"","points":[""]}]}。source 必须是本次文件名。`
+}
+
+export function retryPrompt() {
+  return '【资料解析·重试】不要再读文件。把上一轮的归类结果只重发成一个 JSON 对象，形状为 {"nodes":[{"label":"","source":"","points":[""]}],"unmatched":[{"source":"","why":"","points":[""]}]}。'
+}
+
+function badName(name) {
+  return typeof name !== 'string' || !name || name !== path.basename(name) || name.includes('..')
+}
+
+export function decideIngestRequest({ plan, ingest, names, present, now }) {
+  const current = normalizeIngest(ingest)
+  const list = Array.isArray(names) ? names : []
+  const have = new Set(present || [])
+  if (!list.length || list.some(name => badName(name) || !have.has(name))) {
+    return { httpStatus: 400, body: { ok: false, error: '没有可解析的材料文件' }, ingest: null, action: 'none' }
+  }
+  if (!shouldIngest(plan)) {
+    return { httpStatus: 200, body: { ok: true, skipped: true, reason: '学习计划还没生成' }, ingest: null, action: 'none' }
+  }
+  if (current.status === 'running') {
+    return {
+      httpStatus: 200,
+      action: 'none',
+      body: { ok: true, status: 'queued' },
+      ingest: { ...current, pending: mergeNames(current.pending, list) },
+    }
+  }
+  const startedAt = new Date(now).toISOString()
+  return {
+    httpStatus: 200,
+    action: 'start',
+    body: { ok: true, status: 'running' },
+    ingest: {
+      ...emptyIngest(),
+      status: 'running',
+      files: mergeNames([], list),
+      startedAt,
+    },
+  }
+}
+
+function finishError(ingest, now, error) {
+  return { ...normalizeIngest(ingest), status: 'error', error, finishedAt: new Date(now).toISOString(), retried: false }
+}
+
+export function decideSettle({ ingest, now, turn }) {
+  const current = normalizeIngest(ingest)
+  if (current.status !== 'running') return { action: 'none', ingest: current, json: null }
+  if (!turn || turn.readable === false) return { action: 'lost', ingest: finishError(current, now, '解析会话已丢失'), json: null }
+  const started = Date.parse(current.startedAt || '')
+  if (!Number.isFinite(started) || now - started >= INGEST_TIMEOUT_MS) {
+    return { action: 'timeout', ingest: finishError(current, now, '解析超时'), json: null }
+  }
+  if (turn.running) return { action: 'wait', ingest: current, json: null }
+  const json = extractJson(turn.text)
+  if (json) return { action: 'apply', ingest: current, json }
+  if (current.retried !== true) return { action: 'retry', ingest: { ...current, retried: true }, json: null }
+  return { action: 'invalid', ingest: finishError(current, now, '没有返回可解析的归类结果'), json: null }
 }
 
 export function clipInbox(text) {

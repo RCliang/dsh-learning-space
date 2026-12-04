@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import path from 'node:path'
 import {
   isSkeletonPlan,
   shouldIngest,
@@ -16,6 +17,12 @@ import {
   buildIngestWrites,
   clipInbox,
   INBOX_PREVIEW_BYTES,
+  decideIngestRequest,
+  decideSettle,
+  emptyIngest,
+  ingestPrompt,
+  retryPrompt,
+  PRESERVE_EXCERPT_LINE,
 } from './ingest.js'
 
 test('骨架计划不能解析', () => {
@@ -152,4 +159,60 @@ test('排队名去重，状态缺省为空闲，inbox 超过 20KB 截断', () =>
   const big = clipInbox('x'.repeat(INBOX_PREVIEW_BYTES + 10))
   assert.equal(big.inboxTruncated, true)
   assert.ok(Buffer.byteLength(big.inbox) <= INBOX_PREVIEW_BYTES)
+})
+
+test('解析请求：跳过、拒绝、排队、开始', () => {
+  const now = Date.UTC(2026, 11, 4, 2, 0, 0)
+  const skeleton = { nodes: [{ label: '无条件真理' }, { label: '目标' }] }
+  const real = { nodes: [{ id: 'A', label: '导数' }] }
+  const idle = emptyIngest()
+  const skipped = decideIngestRequest({ plan: skeleton, ingest: idle, names: ['a.pdf'], present: ['a.pdf'], now })
+  assert.equal(skipped.body.skipped, true)
+  assert.equal(skipped.ingest, null)
+  const missing = decideIngestRequest({ plan: real, ingest: idle, names: ['a.pdf'], present: [], now })
+  assert.equal(missing.httpStatus, 400)
+  const running = { ...idle, status: 'running', files: ['old.pdf'] }
+  const queued = decideIngestRequest({ plan: real, ingest: running, names: ['a.pdf', 'a.pdf'], present: ['a.pdf'], now })
+  assert.equal(queued.body.status, 'queued')
+  assert.deepEqual(queued.ingest.pending, ['a.pdf'])
+  const started = decideIngestRequest({ plan: real, ingest: idle, names: ['a.pdf'], present: ['a.pdf'], now })
+  assert.equal(started.action, 'start')
+  assert.equal(started.ingest.status, 'running')
+  assert.equal(started.ingest.startedAt, new Date(now).toISOString())
+})
+
+test('收尾：丢失、超时、应用、重试、无效', () => {
+  const now = Date.UTC(2026, 11, 4, 2, 0, 0)
+  const running = { ...emptyIngest(), status: 'running', startedAt: new Date(now).toISOString(), sessionId: 's1' }
+  assert.equal(decideSettle({ ingest: running, now, turn: { readable: false, running: false, text: '' } }).action, 'lost')
+  const late = { ...running, startedAt: new Date(now - 600001).toISOString() }
+  const timeout = decideSettle({ ingest: late, now, turn: { readable: true, running: false, text: '{"nodes":[]}' } })
+  assert.equal(timeout.action, 'timeout')
+  assert.equal(timeout.json, null)
+  const payload = '{"nodes":[{"label":"导数","source":"a.pdf","points":["极限"]}],"unmatched":[]}'
+  const apply = decideSettle({ ingest: running, now, turn: { readable: true, running: false, text: payload } })
+  assert.equal(apply.action, 'apply')
+  assert.equal(apply.json.nodes[0].label, '导数')
+  const retry = decideSettle({ ingest: running, now, turn: { readable: true, running: false, text: '不是 json' } })
+  assert.equal(retry.action, 'retry')
+  assert.equal(retry.ingest.retried, true)
+  const invalid = decideSettle({ ingest: retry.ingest, now, turn: { readable: true, running: false, text: '还是不行' } })
+  assert.equal(invalid.action, 'invalid')
+  assert.equal(invalid.ingest.error, '没有返回可解析的归类结果')
+})
+
+test('提示词点明路径并且不许改学习数据', () => {
+  const materialsDir = 'E:/materials/微积分'
+  const prompt = ingestPrompt({
+    topic: '微积分',
+    materialsDir,
+    files: ['a.pdf'],
+    nodes: [{ label: '导数' }],
+  })
+  assert.match(prompt, /^【资料解析】/)
+  assert.ok(prompt.includes(path.join(materialsDir, 'a.pdf')))
+  assert.match(prompt, /导数/)
+  assert.match(prompt, /不调用 learn_update/)
+  assert.match(retryPrompt(), /^【资料解析·重试】/)
+  assert.match(PRESERVE_EXCERPT_LINE, /## 资料摘录/)
 })
