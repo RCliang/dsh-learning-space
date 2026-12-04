@@ -101,3 +101,86 @@ export function latestTurnReply(events) {
   const running = start > end
   return { running, text: running ? '' : text }
 }
+
+function cleanPoints(points) {
+  if (!Array.isArray(points)) return []
+  const out = []
+  const seen = new Set()
+  for (const point of points) {
+    if (typeof point !== 'string') continue
+    const text = point.replace(/\s+/g, ' ').trim()
+    if (!text || seen.has(text)) continue
+    seen.add(text)
+    out.push(text)
+  }
+  return out
+}
+
+function sectionParts(base, heading) {
+  const idx = base.indexOf(heading)
+  if (idx < 0) return null
+  const head = base.slice(0, idx)
+  const after = base.slice(idx + heading.length)
+  const match = /\n(?=## )/.exec(after)
+  return {
+    head,
+    body: match ? after.slice(0, match.index) : after,
+    tail: match ? after.slice(match.index + 1) : '',
+    cut: idx + heading.length + (match ? match.index : after.length),
+  }
+}
+
+function insertBeforeTail(base, cut, addition) {
+  let content = base.slice(0, cut)
+  if (!content.endsWith('\n')) content += '\n'
+  content += addition
+  if (!content.endsWith('\n')) content += '\n'
+  return content + base.slice(cut)
+}
+
+export function appendExcerpt(existing, { label, date, source, points }) {
+  const clean = cleanPoints(points)
+  const base = String(existing || '')
+  if (!clean.length) return { content: base, added: 0 }
+  const heading = `## 资料摘录 · ${source} · ${date}`
+  if (!base.trim()) {
+    return {
+      added: clean.length,
+      content: `---\nnode: ${label}\ndate: ${date}\nsource: materials\n---\n\n${heading}\n\n${clean.map(p => `- ${p}`).join('\n')}\n`,
+    }
+  }
+  const parts = sectionParts(base, heading)
+  if (!parts) {
+    const sep = base.endsWith('\n') ? '\n' : '\n\n'
+    return { added: clean.length, content: `${base}${sep}${heading}\n\n${clean.map(p => `- ${p}`).join('\n')}\n` }
+  }
+  const have = new Set([...parts.body.matchAll(/^- (.+)$/gm)].map(m => m[1]))
+  const fresh = clean.filter(p => !have.has(p))
+  if (!fresh.length) return { content: base, added: 0 }
+  return { added: fresh.length, content: insertBeforeTail(base, parts.cut, fresh.map(p => `- ${p}`).join('\n')) }
+}
+
+export function appendInbox(existing, { date, source, why, points }) {
+  const clean = cleanPoints(points)
+  const reason = String(why || '').trim() || '对不上现有节点'
+  const base = String(existing || '')
+  const heading = `## ${source} · ${date}`
+  if (!base.trim()) {
+    const bullets = [`- 原因：${reason}`, ...clean.map(p => `- ${p}`)]
+    return { added: clean.length, content: `# 未归类资料\n\n${heading}\n\n${bullets.join('\n')}\n` }
+  }
+  const parts = sectionParts(base, heading)
+  if (!parts) {
+    const sep = base.endsWith('\n') ? '\n' : '\n\n'
+    const bullets = [`- 原因：${reason}`, ...clean.map(p => `- ${p}`)]
+    return { added: clean.length, content: `${base}${sep}${heading}\n\n${bullets.join('\n')}\n` }
+  }
+  const hasWhy = /^- 原因：/m.test(parts.body)
+  const have = new Set([...parts.body.matchAll(/^- (.+)$/gm)].map(m => m[1]).filter(line => !line.startsWith('原因：')))
+  const fresh = clean.filter(p => !have.has(p))
+  if (!fresh.length && hasWhy) return { content: base, added: 0 }
+  const lines = []
+  if (!hasWhy) lines.push(`- 原因：${reason}`)
+  lines.push(...fresh.map(p => `- ${p}`))
+  return { added: fresh.length, content: insertBeforeTail(base, parts.cut, lines.join('\n')) }
+}

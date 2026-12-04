@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { isSkeletonPlan, shouldIngest, matchPlanNode, noteFilename, matchNoteFile, extractJson, latestTurnReply } from './ingest.js'
+import { isSkeletonPlan, shouldIngest, matchPlanNode, noteFilename, matchNoteFile, extractJson, latestTurnReply, appendExcerpt, appendInbox } from './ingest.js'
 
 test('骨架计划不能解析', () => {
   const nodes = [{ label: '无条件真理' }, { label: '目标' }]
@@ -60,4 +60,27 @@ test('一轮结束后才交出助手文本', () => {
   assert.deepEqual(latestTurnReply(events), { running: true, text: '' })
   events.push({ type: 'turn/end', seq: 6 })
   assert.deepEqual(latestTurnReply(events), { running: false, text: '{"unmatched":[]}' })
+})
+
+test('摘录追加到原笔记，重复要点不写第二次', () => {
+  const first = appendExcerpt('', { label: '导数', date: '2026-12-04', source: 'a.pdf', points: ['极限', '极限'] })
+  assert.match(first.content, /^---\r?\nnode: 导数\r?\ndate: 2026-12-04\r?\nsource: materials\r?\n---/)
+  assert.equal(first.added, 1)
+  const old = `讲解原文\n\n## 资料摘录 · a.pdf · 2026-12-04\n\n- 极限\n`
+  const second = appendExcerpt(old, { label: '导数', date: '2026-12-04', source: 'a.pdf', points: ['极限', '连续'] })
+  assert.match(second.content, /^讲解原文/)
+  assert.equal(second.added, 1)
+  assert.equal(second.content.match(/^- 极限$/gm).length, 1)
+  assert.match(second.content, /^- 连续$/m)
+})
+
+test('未归类保留原因并去重', () => {
+  const first = appendInbox('', { date: '2026-12-04', source: 'b.pdf', points: ['冷门'] })
+  assert.match(first.content, /^# 未归类资料/)
+  assert.match(first.content, /^- 原因：对不上现有节点$/m)
+  assert.equal(first.added, 1)
+  const second = appendInbox(first.content, { date: '2026-12-04', source: 'b.pdf', why: '别的原因', points: ['冷门', '另一条'] })
+  assert.equal(second.added, 1)
+  assert.equal(second.content.match(/^- 原因：/gm).length, 1)
+  assert.match(second.content, /^- 原因：对不上现有节点$/m)
 })
