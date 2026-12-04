@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { isSkeletonPlan, shouldIngest, matchPlanNode, noteFilename, matchNoteFile } from './ingest.js'
+import { isSkeletonPlan, shouldIngest, matchPlanNode, noteFilename, matchNoteFile, extractJson, latestTurnReply } from './ingest.js'
 
 test('骨架计划不能解析', () => {
   const nodes = [{ label: '无条件真理' }, { label: '目标' }]
@@ -39,4 +39,25 @@ test('笔记文件名替换非法字符，匹配三级回退', () => {
   assert.equal(matchNoteFile(files, '链式法则'), '链式法则.md')
   assert.equal(matchNoteFile(files, '积分/分部'), '积分-分部.md')
   assert.equal(matchNoteFile(files, '没有'), null)
+})
+
+test('抽出最后一个带 nodes 或 unmatched 的对象', () => {
+  const payload = { nodes: [{ label: '导数', source: 'a.pdf', points: ['极限'] }], unmatched: [] }
+  assert.deepEqual(extractJson(JSON.stringify(payload)), payload)
+  const fenced = '说明如下\n```json\n' + JSON.stringify(payload) + '\n```\n'
+  assert.deepEqual(extractJson(fenced), payload)
+  assert.equal(extractJson('没有对象'), null)
+})
+
+test('一轮结束后才交出助手文本', () => {
+  const events = [
+    { type: 'turn/start', seq: 1 },
+    { type: 'assistant/message', seq: 2, text: '{"nodes":[]}' },
+    { type: 'turn/end', seq: 3 },
+    { type: 'turn/start', seq: 4 },
+    { type: 'assistant/message', seq: 5, text: '{"unmatched":[]}' },
+  ]
+  assert.deepEqual(latestTurnReply(events), { running: true, text: '' })
+  events.push({ type: 'turn/end', seq: 6 })
+  assert.deepEqual(latestTurnReply(events), { running: false, text: '{"unmatched":[]}' })
 })

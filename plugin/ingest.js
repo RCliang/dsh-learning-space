@@ -47,3 +47,57 @@ export function matchNoteFile(files, node) {
     || stem(f) === node.replace(/[\\/:*?"<>|]/g, '-')
     || norm(stem(f)) === norm(node)) || null
 }
+
+function balancedObject(text, start) {
+  if (text[start] !== '{') return null
+  let depth = 0
+  let inStr = false
+  let esc = false
+  for (let i = start; i < text.length; i++) {
+    const c = text[i]
+    if (inStr) {
+      if (esc) { esc = false; continue }
+      if (c === '\\') { esc = true; continue }
+      if (c === '"') inStr = false
+      continue
+    }
+    if (c === '"') { inStr = true; continue }
+    if (c === '{') depth++
+    else if (c === '}') {
+      depth--
+      if (depth === 0) return text.slice(start, i + 1)
+    }
+  }
+  return null
+}
+
+export function extractJson(text) {
+  const raw = String(text || '')
+  let found = null
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] !== '{') continue
+    const slice = balancedObject(raw, i)
+    if (!slice) continue
+    try {
+      const value = JSON.parse(slice)
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue
+      if (!('nodes' in value) && !('unmatched' in value)) continue
+      found = value
+    } catch { /* 继续找下一个 */ }
+  }
+  return found
+}
+
+export function latestTurnReply(events) {
+  let start = -1
+  let end = -1
+  let text = ''
+  for (const ev of events || []) {
+    if (!ev || typeof ev.seq !== 'number') continue
+    if (ev.type === 'turn/start' && ev.seq >= start) { start = ev.seq; text = '' }
+    else if (ev.type === 'assistant/message' && ev.seq > start && ev.text) text = ev.text
+    else if (ev.type === 'turn/end' && ev.seq > end) end = ev.seq
+  }
+  const running = start > end
+  return { running, text: running ? '' : text }
+}
