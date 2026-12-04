@@ -6,7 +6,7 @@ window.__ModuleLoader__.load({
   id: 'dsh-learn-space',
   factory(require) {
     const React = require('react')
-    const { useEffect, useState, useCallback, useMemo, useRef } = React
+    const { useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef } = React
     const h = React.createElement
 
     const STATUS_COLOR = {
@@ -391,15 +391,29 @@ window.__ModuleLoader__.load({
 .ls-set-note { font-size: 12px; color: var(--dsw-alias-label-secondary); margin: 8px 0 0; }
 .ls-set-warn { font-size: 12px; color: var(--dsw-alias-state-danger-primary, #B5432E); margin: 8px 0 0; }
 .ls-set-ok { font-size: 12px; color: var(--dsw-alias-state-success-primary); margin: 8px 0 0; }
-.ls-focus { display: grid; grid-template-columns: minmax(280px, 5fr) 7fr; gap: 16px; height: calc(100vh - 140px); }
-.ls-focus-left { overflow-y: auto; padding-right: 4px; }
+.ls-focus { display: flex; align-items: stretch; height: calc(100vh - 140px); min-width: 0; }
+.ls-focus-left { box-sizing: border-box; overflow-y: auto; padding-right: 4px; flex: 0 0 auto;
+  width: 42%; min-width: 220px; }
+.ls-focus-split { box-sizing: border-box; flex: 0 0 16px; width: 16px; cursor: col-resize; position: relative;
+  touch-action: none; user-select: none; }
+.ls-focus-split::before { content: ''; position: absolute; top: 8px; bottom: 8px; left: 50%; width: 2px;
+  margin-left: -1px; border-radius: 1px; background: var(--dsw-alias-border-l1); }
+.ls-focus-split:hover::before, .ls-focus-split.dragging::before, .ls-focus-split:focus-visible::before {
+  background: var(--dsw-alias-brand-primary); }
+.ls-focus-split:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
 .ls-focus-head { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
 .ls-focus-title { font-size: 17px; font-weight: 700; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ls-focus-right { display: flex; flex-direction: column; min-height: 0; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; padding: 12px 14px; background: var(--dsw-alias-bg-layer-1); }
+.ls-focus-right { box-sizing: border-box; display: flex; flex-direction: column; flex: 1 1 auto; min-width: 260px; min-height: 0;
+  border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; padding: 12px 14px; background: var(--dsw-alias-bg-layer-1); }
 .ls-focus-right .ls-chat { margin-top: 0; border-top: none; padding-top: 0; flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .ls-focus-right .ls-chat-list { flex: 1; max-height: none; min-height: 200px; }
 .ls-focus-cta { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 10px; }
-@media (max-width: 900px) { .ls-focus { grid-template-columns: 1fr; height: auto; } .ls-focus-left { max-height: 40vh; } }
+@media (max-width: 900px) {
+  .ls-focus { flex-direction: column; height: auto; }
+  .ls-focus-left { width: auto !important; min-width: 0; max-height: 40vh; }
+  .ls-focus-split { display: none; }
+  .ls-focus-right { min-width: 0; }
+}
 .ls-side-name { flex: 1; min-width: 0; }
 .ls-side-frac { font-size: 12px; color: var(--dsw-alias-label-secondary); flex: none; }
 .ls-detail { background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l1);
@@ -1763,15 +1777,151 @@ window.__ModuleLoader__.load({
       )
     }
 
-    /** 专注学习页：左 = 教的知识（方案/学习记录/材料），右 = 问答对话窗，头部带返回 */
+    const FOCUS_SPLIT_KEY = 'dsh-learn-space.focus-left'
+    const FOCUS_LEFT_MIN = 220
+    const FOCUS_RIGHT_MIN = 260
+    const FOCUS_SPLIT_PX = 16
+
+    function readFocusLeft() {
+      try {
+        const n = Number(localStorage.getItem(FOCUS_SPLIT_KEY))
+        if (Number.isFinite(n) && n >= FOCUS_LEFT_MIN) return Math.round(n)
+      } catch { /* 隐私模式等读不到 */ }
+      return null
+    }
+
+    function writeFocusLeft(px) {
+      try {
+        if (px == null) localStorage.removeItem(FOCUS_SPLIT_KEY)
+        else localStorage.setItem(FOCUS_SPLIT_KEY, String(px))
+      } catch { /* 写不进去就只在本次生效 */ }
+    }
+
+    function clampFocusLeft(px, total) {
+      const max = total - FOCUS_SPLIT_PX - FOCUS_RIGHT_MIN
+      const lo = Math.max(FOCUS_LEFT_MIN, px)
+      if (max < FOCUS_LEFT_MIN) return Math.round(lo)
+      return Math.round(Math.min(max, lo))
+    }
+
+    function focusNarrow() {
+      return window.matchMedia('(max-width: 900px)').matches
+    }
+
+    /** 专注学习页：左 = 教的知识（方案/学习记录/材料），右 = 问答对话窗，中间可拖动调节宽度 */
     function StudyFocusView({ topic, onBack, onOpenInSession, onRefresh, onStart, starting, noteReload, onIngestSettled }) {
       const [quizTick, setQuizTick] = useState(0)
+      const leftEl = useRef(null)
+      const splitEl = useRef(null)
+      const widthRef = useRef(readFocusLeft())
+      const dragCleanup = useRef(null)
+      const [leftPx, setLeftPx] = useState(widthRef.current)
       const phase = topic.phase === 1 ? 1 : 2
       const total = topic.nodes.length || topic.order.length || 0
       const done = topic.counts.done || 0
-      const nodeStatus = new Map(topic.nodes.map(n => [n.label, n.status]))
+
+      const paintWidth = () => {
+        const el = leftEl.current
+        if (!el) return
+        if (widthRef.current == null || focusNarrow()) {
+          el.style.width = ''
+          return
+        }
+        const root = el.parentElement
+        const total = root ? root.getBoundingClientRect().width : 0
+        // 容器还没布局（宽度为 0）时不要把记住的宽度夹没
+        if (total >= FOCUS_LEFT_MIN + FOCUS_SPLIT_PX + FOCUS_RIGHT_MIN) {
+          const next = clampFocusLeft(widthRef.current, total)
+          if (next !== widthRef.current) {
+            widthRef.current = next
+            writeFocusLeft(next)
+          }
+        }
+        el.style.width = `${widthRef.current}px`
+      }
+
+      useLayoutEffect(() => { paintWidth() })
+      useEffect(() => () => { dragCleanup.current?.() }, [])
+      useEffect(() => {
+        const onResize = () => { paintWidth() }
+        window.addEventListener('resize', onResize)
+        return () => window.removeEventListener('resize', onResize)
+      }, [])
+
+      const commitWidth = px => {
+        const el = leftEl.current
+        const root = el && el.parentElement
+        widthRef.current = root ? clampFocusLeft(px, root.getBoundingClientRect().width) : Math.round(Math.max(FOCUS_LEFT_MIN, px))
+        paintWidth()
+        writeFocusLeft(widthRef.current)
+        setLeftPx(widthRef.current)
+      }
+
+      const resetWidth = () => {
+        widthRef.current = null
+        paintWidth()
+        writeFocusLeft(null)
+        setLeftPx(null)
+      }
+
+      const onSplitPointerDown = e => {
+        if (e.button !== 0 || focusNarrow()) return
+        const handle = e.currentTarget
+        const root = handle.parentElement
+        const left = leftEl.current
+        if (!root || !left) return
+        if (e.detail >= 2) { resetWidth(); return }
+        e.preventDefault()
+        const startX = e.clientX
+        const startW = left.getBoundingClientRect().width
+        widthRef.current = startW
+        splitEl.current?.classList.add('dragging')
+        document.body.style.cursor = 'col-resize'
+        document.body.style.userSelect = 'none'
+        const move = ev => {
+          const next = clampFocusLeft(startW + (ev.clientX - startX), root.getBoundingClientRect().width)
+          widthRef.current = next
+          left.style.width = `${next}px`
+        }
+        const finish = () => {
+          detach()
+          document.body.style.cursor = ''
+          document.body.style.userSelect = ''
+          splitEl.current?.classList.remove('dragging')
+          dragCleanup.current = null
+          widthRef.current = clampFocusLeft(widthRef.current == null ? startW : widthRef.current, root.getBoundingClientRect().width)
+          paintWidth()
+          writeFocusLeft(widthRef.current)
+          setLeftPx(widthRef.current)
+        }
+        const detach = () => {
+          handle.removeEventListener('pointermove', move)
+          handle.removeEventListener('pointerup', finish)
+          handle.removeEventListener('pointercancel', finish)
+        }
+        dragCleanup.current = () => {
+          detach()
+          document.body.style.cursor = ''
+          document.body.style.userSelect = ''
+          splitEl.current?.classList.remove('dragging')
+        }
+        handle.addEventListener('pointermove', move)
+        handle.addEventListener('pointerup', finish)
+        handle.addEventListener('pointercancel', finish)
+        try { handle.setPointerCapture(e.pointerId) } catch { /* 不支持就靠元素上的监听 */ }
+      }
+
+      const onSplitKeyDown = e => {
+        const left = leftEl.current
+        if (!left || focusNarrow()) return
+        const cur = left.getBoundingClientRect().width
+        if (e.key === 'ArrowLeft') { e.preventDefault(); commitWidth(cur - (e.shiftKey ? 48 : 16)) }
+        else if (e.key === 'ArrowRight') { e.preventDefault(); commitWidth(cur + (e.shiftKey ? 48 : 16)) }
+        else if (e.key === 'Home') { e.preventDefault(); resetWidth() }
+      }
+
       return h('div', { className: 'ls-focus' },
-        h('div', { className: 'ls-focus-left' },
+        h('div', { className: 'ls-focus-left', ref: leftEl },
           h('div', { className: 'ls-focus-head' },
             h('button', { className: 'ls-btn', type: 'button', onClick: onBack }, '← 返回'),
             h('span', { className: 'ls-focus-title', title: topic.name }, topic.name),
@@ -1788,6 +1938,21 @@ window.__ModuleLoader__.load({
             onStudy: label => onStart(topic.name, 2, false, label),
           }),
           h(MaterialList, { topic, onRefresh, onIngestSettled })),
+        h('div', {
+          className: 'ls-focus-split',
+          ref: splitEl,
+          role: 'separator',
+          tabIndex: 0,
+          'aria-orientation': 'vertical',
+          'aria-label': '调节左右栏宽度',
+          'aria-valuemin': FOCUS_LEFT_MIN,
+          'aria-valuenow': leftPx == null ? undefined : leftPx,
+          'aria-valuetext': leftPx == null ? '默认宽度' : `${leftPx}像素`,
+          title: '拖动调节宽度，双击恢复默认',
+          onPointerDown: onSplitPointerDown,
+          onKeyDown: onSplitKeyDown,
+          onDoubleClick: resetWidth,
+        }),
         h('div', { className: 'ls-focus-right' },
           h(ChatWindow, {
             key: `${topic.name}-${phase}`,
