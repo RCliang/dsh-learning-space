@@ -10,7 +10,10 @@ import path from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID as cryptoRandomUUID } from 'node:crypto'
 import { annotateQuiz, appendQuizLog, parseQuizLog } from './quiz.js'
-import { isSkeletonPlan, matchNoteFile } from './ingest.js'
+import {
+  isSkeletonPlan, matchNoteFile, normalizeIngest, clipInbox, PRESERVE_EXCERPT_LINE,
+  decideIngestRequest, decideSettle, latestTurnReply, buildIngestWrites, ingestPrompt, retryPrompt,
+} from './ingest.js'
 
 export const inject = ['tools', 'webServer', 'sessionController', 'sessionTitle', 'sessions']
 
@@ -123,6 +126,10 @@ async function listTopics(root) {
       try { notes = (await readdir(path.join(dir, e.name, 'notes'))).filter(f => f.endsWith('.md')) } catch { /* 无笔记 */ }
       // 两阶段会话状态：读侧推导（旧 {sessionId} → phase2 存量），sessionId 保留为镜像字段
       const sessionState = await readSessionState(path.join(dir, e.name))
+      // 未归类收件箱读失败当空，不能因此跳过整门课
+      let inboxRaw = ''
+      try { inboxRaw = await readFile(path.join(dir, e.name, 'inbox.md'), 'utf8') } catch { /* 无收件箱 */ }
+      const inboxPreview = clipInbox(inboxRaw)
       const planReady = sessionState.phase === 1 && plan.nodes.length >= 2 && !isSkeletonPlan(plan.nodes)
       let studyLog = []
       try { studyLog = parseStudyLog(await readFile(path.join(dir, e.name, 'study-log.md'), 'utf8')) } catch { /* 无学习记录 */ }
@@ -140,6 +147,7 @@ async function listTopics(root) {
         phase: sessionState.phase, phase1SessionId: sessionState.phase1SessionId,
         phase2SessionId: sessionState.phase2SessionId, webSearch: sessionState.webSearch,
         workspace: sessionState.workspace, workspaceOwned: sessionState.workspaceOwned,
+        ingest: sessionState.ingest, inbox: inboxPreview.inbox, inboxTruncated: inboxPreview.inboxTruncated,
         planReady, studyLog: studyLog.slice().reverse().slice(0, 50), materials })
     } catch { /* 无 plan.md 的目录跳过 */ }
   }
@@ -408,6 +416,7 @@ function emptySessionState() {
   return {
     phase: 1, phase1SessionId: null, phase2SessionId: null, webSearch: true,
     workspace: null, workspaceOwned: false,
+    ingest: normalizeIngest(null),
   }
 }
 
@@ -421,13 +430,17 @@ async function readSessionState(topicDir) {
     return {
       phase: 2, phase1SessionId: null, phase2SessionId: raw.sessionId,
       webSearch: raw.webSearch !== false, workspace, workspaceOwned,
+      ingest: normalizeIngest(raw && raw.ingest),
     }
   }
   const phase1SessionId = raw.phase1SessionId ?? null
   const phase2SessionId = raw.phase2SessionId ?? null
   let phase = raw.phase
   if (phase !== 1 && phase !== 2) phase = phase2SessionId ? 2 : 1
-  return { phase, phase1SessionId, phase2SessionId, webSearch: raw.webSearch !== false, workspace, workspaceOwned }
+  return {
+    phase, phase1SessionId, phase2SessionId, webSearch: raw.webSearch !== false, workspace, workspaceOwned,
+    ingest: normalizeIngest(raw && raw.ingest),
+  }
 }
 
 /** 写侧始终带镜像 sessionId = phase2SessionId ?? phase1SessionId：回滚到旧插件仍能路由到会话 */
@@ -440,6 +453,7 @@ async function writeSessionState(topicDir, state) {
     sessionId: state.phase2SessionId ?? state.phase1SessionId ?? null,
     workspace: state.workspace || null,
     workspaceOwned: state.workspaceOwned === true,
+    ingest: normalizeIngest(state.ingest),
   }
   await writeFile(path.join(topicDir, 'session.json'), JSON.stringify(doc, null, 2), 'utf8')
   return doc
@@ -638,6 +652,7 @@ ${workspaceLine(topic, workspace)}`
 function seedPhase2(topic, goal, webSearch, hasMaterials, materialsDir, workspace, focusNode) {
   return `我开始课程《${topic}》的正式学习${goal ? `（目标：${goal}）` : ''}。请先调用 learn_guide 获取教学方法，再调用 learn_status 查看进度，${orderLine(topic, focusNode)}
 每教完一个节点，依次：①向我确认掌握情况后才进入下一节点；②用 learn_update 的 save 更新 plan.md 中该节点的 checkbox 状态；③**必须**用 learn_update 的 study_log 把本节点摘要（知识点要点 + 我的掌握情况）写入学习记录；④发现我答错的题用 record_mistake 记错题；⑤**必须**维护该节点的教学笔记，顺序不可颠倒：**在输出该节点第一句讲解之前**，先用 learn_update 的 save 把笔记草稿写入 curriculum/${topic}/notes/<节点>.md（frontmatter 带 node/deps/date，正文为本节点要讲的要点提纲），然后才开始讲；我确认掌握后再 save 一次，把完整讲解（公式用 LaTeX）补进同一个文件。面板节点区按这个文件实时渲染，用户点开节点就要能看到教学内容——草稿没写就先别开口讲。
+${PRESERVE_EXCERPT_LINE}
 资料来源：${sourceLine(topic, webSearch, hasMaterials, materialsDir)}
 ${workspaceLine(topic, workspace)}`
 }
@@ -653,6 +668,7 @@ function seedContinuation(topic, goal, webSearch, hasMaterials, materialsDir, wo
   return `【自动续接】课程《${topic}》${goal ? `（目标：${goal}）` : ''}的上一学习会话已达到轮次上限，这是新会话。请接着教，不要从头开课，已确认的节点不要重讲。${next}
 请先调用 learn_guide（如果还没有这套方法）和 learn_status，并阅读 curriculum/${topic}/plan.md。${orderLine(topic, focusNode)}
 笔记、checkbox、学习记录的写法与平时相同：讲解前先把笔记草稿 save 到 curriculum/${topic}/notes/<节点>.md。
+${PRESERVE_EXCERPT_LINE}
 资料来源：${sourceLine(topic, webSearch, hasMaterials, materialsDir)}
 ${workspaceLine(topic, workspace)}
 ${recent}`
@@ -1194,6 +1210,246 @@ export function apply(ctx, config) {
     return created
   }
 
+  // 资料解析：每个课程一条 setTimeout 链。settleTopic 只在 withTopicLock 内调用。
+  const ingestWatchers = new Map()
+
+  function stopIngestWatch(topic) {
+    const slot = ingestWatchers.get(topic)
+    if (!slot) return
+    slot.alive = false
+    if (slot.timer) clearTimeout(slot.timer)
+    ingestWatchers.delete(topic)
+  }
+
+  function watchIngest(topic) {
+    if (ingestWatchers.has(topic)) return
+    const slot = { alive: true, timer: null }
+    ingestWatchers.set(topic, slot)
+    const arm = () => {
+      if (!slot.alive) return
+      slot.timer = setTimeout(() => {
+        slot.timer = null
+        withTopicLock(topic, () => settleTopic(topic))
+          .then(out => {
+            if (!slot.alive) return
+            if (out && out.keep) arm()
+            else stopIngestWatch(topic)
+          })
+          .catch(err => {
+            try { ctx.logger.warn(`learning-space: ingest watch failed for ${topic}: ${String(err && err.message || err)}`) } catch { /* 无 logger */ }
+            if (!slot.alive) return
+            arm()
+          })
+      }, 3000)
+    }
+    arm()
+  }
+
+  function ingestFailed(ingest, message) {
+    return {
+      ...normalizeIngest(ingest),
+      status: 'error',
+      error: String(message || ''),
+      finishedAt: new Date().toISOString(),
+      retried: false,
+    }
+  }
+
+  /** 只允许 notes/ 下的单层 .md，或正好 inbox.md */
+  function allowedIngestRel(file) {
+    const norm = String(file || '').replace(/\\/g, '/')
+    if (!norm || norm.includes('..')) return false
+    if (norm === 'inbox.md') return true
+    if (!norm.startsWith('notes/')) return false
+    const base = norm.slice('notes/'.length)
+    return !!base && !base.includes('/') && base.endsWith('.md') && base !== '.md'
+  }
+
+  async function courseDirExists(topic) {
+    try {
+      const st = await stat(path.join(root, 'curriculum', topic))
+      return st.isDirectory()
+    } catch { return false }
+  }
+
+  /** 建解析会话。调用方需已持有 topic 锁。失败把 ingest 写成 error。 */
+  async function beginIngestSession(topic, state, plan, runningIngest) {
+    const topicDir = path.join(root, 'curriculum', topic)
+    const fail = async (ingest, err) => {
+      const error = String(err && err.message || err)
+      const next = ingestFailed(ingest, error)
+      await writeSessionState(topicDir, { ...state, ingest: next })
+      return { ok: false, httpStatus: 500, body: { ok: false, error }, ingest: next }
+    }
+    let info
+    try { info = await courseContext(topic, state) }
+    catch (err) { return fail(runningIngest, err) }
+    let sessionId
+    try {
+      const created = await ctx.sessionController.create({ cwd: info.workspace })
+      sessionId = created && created.sessionId
+      if (!sessionId) throw new Error('解析会话没有创建成功')
+    } catch (err) { return fail(runningIngest, err) }
+    const running = { ...normalizeIngest(runningIngest), status: 'running', sessionId }
+    const session = ctx.sessions.get(sessionId)
+    if (session) {
+      try { ctx.sessionTitle.rename(session, `资料解析 · ${topic}`) } catch { /* 标题失败不阻塞 */ }
+    }
+    const sel = await readModelSelection(root)
+    if (sel) {
+      try { await ctx.sessionController.selectModel({ sessionId, ...sel }, AbortSignal.timeout(8000)) }
+      catch (err) {
+        try { ctx.logger.warn(`learning-space: selectModel failed for ${sessionId}: ${String(err && err.message || err)}`) } catch { /* 无 logger */ }
+      }
+    }
+    try {
+      await promptSession(sessionId, ingestPrompt({
+        topic,
+        materialsDir: info.materialsDir,
+        files: running.files,
+        nodes: (plan && plan.nodes) || [],
+      }))
+    } catch (err) { return fail(running, err) }
+    await writeSessionState(topicDir, { ...state, ingest: running })
+    return { ok: true, httpStatus: 200, body: { ok: true, status: 'running', sessionId }, ingest: running }
+  }
+
+  /** 本批已经结束并落盘。pending 当作下一批；只有 action 为 start 才建会话，避免重复启动。 */
+  async function chainPending(topic, state, settled) {
+    const topicDir = path.join(root, 'curriculum', topic)
+    const normalized = normalizeIngest(settled)
+    await writeSessionState(topicDir, { ...state, ingest: normalized })
+    if (!normalized.pending.length) return normalized
+    let plan = null
+    try { plan = parsePlan(await readFile(path.join(topicDir, 'plan.md'), 'utf8')) } catch { plan = null }
+    let present = []
+    try { present = await readdir(materialsDirOf(topic)) } catch { present = [] }
+    const decision = decideIngestRequest({
+      plan, ingest: normalized, names: normalized.pending, present, now: Date.now(),
+    })
+    if (decision.action !== 'start' || !decision.ingest) return normalized
+    const started = await beginIngestSession(topic, state, plan, decision.ingest)
+    return started.ingest
+  }
+
+  async function readIngestTurn(sessionId) {
+    try {
+      const page = await readEvents(sessionId)
+      const events = []
+      for (const record of (page && page.records) || []) {
+        const ev = unwrapRecord(record)
+        if (!ev) continue
+        events.push({
+          type: ev.type,
+          seq: ev.seq,
+          text: ev.type === 'assistant/message'
+            ? textOf(ev.data && ev.data.message && ev.data.message.content)
+            : '',
+        })
+      }
+      const reply = latestTurnReply(events)
+      return { readable: true, running: reply.running, text: reply.text }
+    } catch {
+      // 读不到，或会话不存在（isSessionNotFound）：都算不可读
+      return { readable: false }
+    }
+  }
+
+  async function applyIngestResult(topic, state, parsed) {
+    const topicDir = path.join(root, 'curriculum', topic)
+    let plan = null
+    try { plan = parsePlan(await readFile(path.join(topicDir, 'plan.md'), 'utf8')) } catch { plan = null }
+    const noteFiles = []
+    const unreadableNotes = new Set()
+    try {
+      const notesDir = path.join(topicDir, 'notes')
+      for (const name of await readdir(notesDir)) {
+        if (!name.endsWith('.md')) continue
+        try { noteFiles.push({ name, content: await readFile(path.join(notesDir, name), 'utf8') }) }
+        catch { unreadableNotes.add(name) }
+      }
+    } catch { /* 无 notes 目录 */ }
+    let inbox = ''
+    try { inbox = await readFile(path.join(topicDir, 'inbox.md'), 'utf8') } catch { inbox = '' }
+    const built = buildIngestWrites({
+      plan, noteFiles, inbox, parsed, files: state.ingest.files,
+      date: new Date().toISOString().slice(0, 10),
+    })
+    const failedLabels = []
+    const failedKeys = new Set()
+    const failWrite = (label, noteKey) => {
+      failedLabels.push(label)
+      if (noteKey) failedKeys.add(noteKey)
+    }
+    for (const w of built.writes || []) {
+      const label = w.file === 'inbox.md' ? 'inbox.md' : (w.noteKey || String(w.file || ''))
+      if (!allowedIngestRel(w.file)) { failWrite(label, w.noteKey); continue }
+      const norm = String(w.file).replace(/\\/g, '/')
+      const base = norm === 'inbox.md' ? '' : path.basename(norm)
+      if (base && unreadableNotes.has(base)) { failWrite(label, w.noteKey); continue }
+      try {
+        const abs = norm === 'inbox.md'
+          ? path.join(topicDir, 'inbox.md')
+          : path.join(topicDir, 'notes', base)
+        await mkdir(path.dirname(abs), { recursive: true })
+        await writeFile(abs, typeof w.content === 'string' ? w.content : '', 'utf8')
+      } catch { failWrite(label, w.noteKey) }
+    }
+    const done = {
+      ...normalizeIngest(state.ingest),
+      status: 'done',
+      finishedAt: new Date().toISOString(),
+      error: failedLabels.length ? `写入失败：${failedLabels.join('、')}` : '',
+      applied: (built.applied || []).filter(key => !failedKeys.has(key)),
+      unmatched: built.unmatched,
+      retried: false,
+    }
+    return chainPending(topic, state, done)
+  }
+
+  /** 收尾一轮解析。调用方需已持有 topic 锁，这里不再加锁。 */
+  async function settleTopic(topic) {
+    const topicDir = path.join(root, 'curriculum', topic)
+    const state = await readSessionState(topicDir)
+    const now = Date.now()
+    let turn = { readable: true, running: false, text: '' }
+    if (state.ingest.status === 'running') {
+      turn = state.ingest.sessionId
+        ? await readIngestTurn(state.ingest.sessionId)
+        : { readable: false }
+    }
+    const decision = decideSettle({ ingest: state.ingest, now, turn })
+    if (decision.action === 'none') return { keep: false, ingest: state.ingest }
+    if (decision.action === 'wait') return { keep: true, ingest: state.ingest }
+    if (decision.action === 'timeout') {
+      const sessionId = state.ingest.sessionId
+      if (sessionId && typeof ctx.sessionController.cancel === 'function') {
+        try { await ctx.sessionController.cancel({ sessionId }, AbortSignal.timeout(8000)) }
+        catch { /* 忽略取消失败 */ }
+      }
+      const ingest = await chainPending(topic, state, decision.ingest)
+      return { keep: ingest.status === 'running', ingest }
+    }
+    if (decision.action === 'lost' || decision.action === 'invalid') {
+      const ingest = await chainPending(topic, state, decision.ingest)
+      return { keep: ingest.status === 'running', ingest }
+    }
+    if (decision.action === 'retry') {
+      await writeSessionState(topicDir, { ...state, ingest: decision.ingest })
+      try { await promptSession(decision.ingest.sessionId, retryPrompt()) }
+      catch (err) {
+        const ingest = await chainPending(topic, state, ingestFailed(decision.ingest, err && err.message || err))
+        return { keep: ingest.status === 'running', ingest }
+      }
+      return { keep: true, ingest: decision.ingest }
+    }
+    if (decision.action === 'apply') {
+      const ingest = await applyIngestResult(topic, state, decision.json)
+      return { keep: ingest.status === 'running', ingest }
+    }
+    return { keep: state.ingest.status === 'running', ingest: state.ingest }
+  }
+
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: '/api/learning-space',
@@ -1259,6 +1515,51 @@ export function apply(ctx, config) {
             return
           }
           send(200, { ok: true, files: saved, errors })
+          return
+        }
+        // 资料解析：POST 启动或排队；GET 收尾一次并返回当前 ingest
+        if (req.method === 'POST' && url.pathname === '/api/learning-space/materials/ingest') {
+          const body = await readBody(req)
+          const topic = body && typeof body === 'object' ? body.topic : ''
+          const names = body && typeof body === 'object' ? body.files : undefined
+          if (!validTopic(topic)) { send(400, { ok: false, error: 'invalid topic' }); return }
+          const result = await withTopicLock(topic, async () => {
+            if (!await courseDirExists(topic)) {
+              return { httpStatus: 404, body: { ok: false, error: '课程不存在' }, watch: false }
+            }
+            const topicDir = path.join(root, 'curriculum', topic)
+            let plan = null
+            try { plan = parsePlan(await readFile(path.join(topicDir, 'plan.md'), 'utf8')) } catch { plan = null }
+            let present = []
+            try { present = await readdir(materialsDirOf(topic)) } catch { present = [] }
+            const state = await readSessionState(topicDir)
+            const decision = decideIngestRequest({
+              plan, ingest: state.ingest, names, present, now: Date.now(),
+            })
+            if (decision.action === 'start') {
+              const started = await beginIngestSession(topic, state, plan, decision.ingest)
+              return { httpStatus: started.httpStatus, body: started.body, watch: started.ok }
+            }
+            if (decision.ingest) await writeSessionState(topicDir, { ...state, ingest: decision.ingest })
+            const current = normalizeIngest(decision.ingest || state.ingest)
+            return {
+              httpStatus: decision.httpStatus,
+              body: decision.body,
+              watch: current.status === 'running',
+            }
+          })
+          if (result.watch) watchIngest(topic)
+          send(result.httpStatus, result.body)
+          return
+        }
+        if (req.method === 'GET' && url.pathname === '/api/learning-space/materials/ingest') {
+          const topic = url.searchParams.get('topic') || ''
+          if (!validTopic(topic)) { send(400, { ok: false, error: 'invalid topic' }); return }
+          if (!await courseDirExists(topic)) { send(404, { ok: false, error: '课程不存在' }); return }
+          const settled = await withTopicLock(topic, () => settleTopic(topic))
+          if (settled.keep) watchIngest(topic)
+          else stopIngestWatch(topic)
+          send(200, { ok: true, ingest: settled.ingest })
           return
         }
         if (req.method === 'GET' && url.pathname === '/api/learning-space/overview') {
@@ -1779,4 +2080,11 @@ export function apply(ctx, config) {
       }
     },
   }))
+
+  // 启动时只给仍在 running 的课挂观察者，不在 listTopics 里收尾
+  listTopics(root).then(topics => {
+    for (const topic of topics) {
+      if (topic.ingest && topic.ingest.status === 'running') watchIngest(topic.name)
+    }
+  }).catch(() => { /* 启动扫描失败不阻塞插件 */ })
 }
