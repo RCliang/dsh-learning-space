@@ -1,4 +1,8 @@
+import { Buffer } from 'node:buffer'
+
 export const SKELETON_LABELS = ['无条件真理', '目标']
+export const INBOX_PREVIEW_BYTES = 20 * 1024
+const INGEST_STATUS = new Set(['idle', 'running', 'done', 'error'])
 
 export function isSkeletonPlan(nodes) {
   return Array.isArray(nodes)
@@ -183,4 +187,117 @@ export function appendInbox(existing, { date, source, why, points }) {
   if (!hasWhy) lines.push(`- 原因：${reason}`)
   lines.push(...fresh.map(p => `- ${p}`))
   return { added: fresh.length, content: insertBeforeTail(base, parts.cut, lines.join('\n')) }
+}
+
+export function emptyIngest() {
+  return {
+    status: 'idle', sessionId: null, files: [], pending: [],
+    startedAt: null, finishedAt: null, error: '', applied: [], unmatched: 0, retried: false,
+  }
+}
+
+export function normalizeIngest(raw) {
+  const base = emptyIngest()
+  if (!raw || typeof raw !== 'object') return base
+  const status = INGEST_STATUS.has(raw.status) ? raw.status : 'idle'
+  const names = list => Array.isArray(list) ? list.filter(x => typeof x === 'string') : []
+  return {
+    ...base,
+    status,
+    sessionId: typeof raw.sessionId === 'string' ? raw.sessionId : null,
+    files: names(raw.files),
+    pending: names(raw.pending),
+    startedAt: typeof raw.startedAt === 'string' ? raw.startedAt : null,
+    finishedAt: typeof raw.finishedAt === 'string' ? raw.finishedAt : null,
+    error: typeof raw.error === 'string' ? raw.error : '',
+    applied: names(raw.applied),
+    unmatched: Number.isFinite(raw.unmatched) ? raw.unmatched : 0,
+    retried: raw.retried === true,
+  }
+}
+
+export function mergeNames(existing, extra) {
+  const out = []
+  const seen = new Set()
+  for (const name of [...(existing || []), ...(extra || [])]) {
+    if (typeof name !== 'string' || !name || name.includes('/') || name.includes('\\') || name.includes('..')) continue
+    if (seen.has(name)) continue
+    seen.add(name)
+    out.push(name)
+  }
+  return out
+}
+
+export function clipInbox(text) {
+  const raw = String(text || '')
+  if (Buffer.byteLength(raw) <= INBOX_PREVIEW_BYTES) return { inbox: raw, inboxTruncated: false }
+  return {
+    inbox: Buffer.from(raw).subarray(0, INBOX_PREVIEW_BYTES).toString('utf8'),
+    inboxTruncated: true,
+  }
+}
+
+function pointsOf(entry) {
+  return cleanPoints(entry && entry.points)
+}
+
+export function classify(plan, files, parsed) {
+  const allowed = new Set(files || [])
+  const unmatched = []
+  const grouped = new Map()
+  const take = (entry, fallbackWhy) => {
+    const points = pointsOf(entry)
+    if (!points.length) return
+    const source = String(entry && entry.source || '')
+    if (!allowed.has(source)) {
+      unmatched.push({ source, why: '来源不在本批文件中', points })
+      return
+    }
+    const hit = matchPlanNode(plan, entry && entry.label)
+    if (!hit) {
+      unmatched.push({ source, why: String(entry && entry.why || '').trim() || fallbackWhy, points })
+      return
+    }
+    if (!grouped.has(hit.noteKey)) grouped.set(hit.noteKey, [])
+    grouped.get(hit.noteKey).push({ source, points })
+  }
+  for (const entry of (parsed && parsed.nodes) || []) take(entry, '对不上现有节点')
+  for (const entry of (parsed && parsed.unmatched) || []) take({ ...entry, label: '' }, '对不上现有节点')
+  const notes = []
+  for (const node of (plan && plan.nodes) || []) {
+    const noteKey = node.label || node.id
+    const blocks = grouped.get(noteKey)
+    if (blocks && blocks.length) notes.push({ noteKey, blocks })
+  }
+  return { notes, unmatched }
+}
+
+export function buildIngestWrites({ plan, noteFiles, inbox, parsed, files, date }) {
+  const classified = classify(plan, files, parsed)
+  const writes = []
+  const applied = []
+  const filesByName = new Map((noteFiles || []).map(file => [file.name, file.content || '']))
+  const names = [...filesByName.keys()]
+  for (const note of classified.notes) {
+    const existingName = matchNoteFile(names, note.noteKey)
+    let content = existingName ? filesByName.get(existingName) : ''
+    let added = 0
+    for (const block of note.blocks) {
+      const next = appendExcerpt(content, { label: note.noteKey, date, source: block.source, points: block.points })
+      content = next.content
+      added += next.added
+    }
+    if (!added) continue
+    writes.push({ file: `notes/${existingName || noteFilename(note.noteKey)}`, content, noteKey: note.noteKey })
+    applied.push(note.noteKey)
+  }
+  let inboxText = String(inbox || '')
+  let unmatched = 0
+  for (const item of classified.unmatched) {
+    const next = appendInbox(inboxText, { ...item, date })
+    inboxText = next.content
+    unmatched += next.added
+  }
+  if (unmatched) writes.push({ file: 'inbox.md', content: inboxText })
+  return { writes, applied, unmatched }
 }

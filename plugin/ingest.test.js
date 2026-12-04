@@ -1,6 +1,22 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { isSkeletonPlan, shouldIngest, matchPlanNode, noteFilename, matchNoteFile, extractJson, latestTurnReply, appendExcerpt, appendInbox } from './ingest.js'
+import {
+  isSkeletonPlan,
+  shouldIngest,
+  matchPlanNode,
+  noteFilename,
+  matchNoteFile,
+  extractJson,
+  latestTurnReply,
+  appendExcerpt,
+  appendInbox,
+  mergeNames,
+  normalizeIngest,
+  classify,
+  buildIngestWrites,
+  clipInbox,
+  INBOX_PREVIEW_BYTES,
+} from './ingest.js'
 
 test('骨架计划不能解析', () => {
   const nodes = [{ label: '无条件真理' }, { label: '目标' }]
@@ -83,4 +99,57 @@ test('未归类保留原因并去重', () => {
   assert.equal(second.added, 1)
   assert.equal(second.content.match(/^- 原因：/gm).length, 1)
   assert.match(second.content, /^- 原因：对不上现有节点$/m)
+})
+
+test('来源不对或节点不对都进未归类，命中的按计划顺序', () => {
+  const plan = { nodes: [{ id: 'A', label: '导数' }, { id: 'B', label: '积分' }], order: [] }
+  const parsed = {
+    nodes: [
+      { label: '积分', source: 'a.pdf', points: ['面积'] },
+      { label: '不存在', source: 'a.pdf', points: ['丢弃'] },
+      { label: '导数', source: '别的.pdf', points: ['不该出现'] },
+    ],
+    unmatched: [],
+  }
+  const out = classify(plan, ['a.pdf'], parsed)
+  assert.deepEqual(out.notes.map(n => n.noteKey), ['积分'])
+  assert.equal(out.unmatched.length, 2)
+  assert.equal(out.unmatched.find(x => x.points.includes('不该出现')).why, '来源不在本批文件中')
+})
+
+test('落盘清单不改计划文件，重复摘录不写', () => {
+  const plan = { nodes: [{ id: 'A', label: '导数' }], order: [] }
+  const note = appendExcerpt('', { label: '导数', date: '2026-12-04', source: 'a.pdf', points: ['极限'] }).content
+  const again = buildIngestWrites({
+    plan,
+    noteFiles: [{ name: '导数.md', content: note }],
+    inbox: '',
+    parsed: { nodes: [{ label: '导数', source: 'a.pdf', points: ['极限'] }], unmatched: [] },
+    files: ['a.pdf'],
+    date: '2026-12-04',
+  })
+  assert.deepEqual(again.writes, [])
+  assert.deepEqual(again.applied, [])
+  const fresh = buildIngestWrites({
+    plan,
+    noteFiles: [],
+    inbox: '',
+    parsed: { nodes: [{ label: '导数', source: 'a.pdf', points: ['极限'] }], unmatched: [{ source: 'a.pdf', points: ['冷门'] }] },
+    files: ['a.pdf'],
+    date: '2026-12-04',
+  })
+  assert.deepEqual(fresh.writes.map(w => w.file), ['notes/导数.md', 'inbox.md'])
+  assert.deepEqual(fresh.applied, ['导数'])
+  assert.equal(fresh.unmatched, 1)
+  assert.equal(fresh.writes.some(w => w.file === 'plan.md'), false)
+})
+
+test('排队名去重，状态缺省为空闲，inbox 超过 20KB 截断', () => {
+  assert.deepEqual(mergeNames(['a.pdf', 'bad/x'], ['a.pdf', 'b.pdf']), ['a.pdf', 'b.pdf'])
+  assert.equal(normalizeIngest(null).status, 'idle')
+  assert.equal(normalizeIngest({ status: 'running', retried: true }).retried, true)
+  assert.equal(clipInbox('短').inboxTruncated, false)
+  const big = clipInbox('x'.repeat(INBOX_PREVIEW_BYTES + 10))
+  assert.equal(big.inboxTruncated, true)
+  assert.ok(Buffer.byteLength(big.inbox) <= INBOX_PREVIEW_BYTES)
 })
