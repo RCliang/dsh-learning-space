@@ -10,7 +10,7 @@ import path from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID as cryptoRandomUUID } from 'node:crypto'
 import { annotateQuiz, appendQuizLog, parseQuizLog } from './quiz.js'
-import { isSkeletonPlan } from './ingest.js'
+import { isSkeletonPlan, matchNoteFile } from './ingest.js'
 
 export const inject = ['tools', 'webServer', 'sessionController', 'sessionTitle', 'sessions']
 
@@ -686,16 +686,6 @@ function safeJoin(root, rel, allowedBases) {
 }
 
 // ── 导出报告（自包含 HTML）─────────────────────────
-
-/** 笔记文件名匹配：notes 目录文件列表 + 节点名 → 匹配的文件名（精确/清洗/归一化三级） */
-function matchNoteFile(files, node) {
-  const stem = n => n.replace(/\.md$/i, '')
-  const norm = s => s.replace(/[\s\u3000（）()：:、，,。.\-—_/\\]/g, '')
-  return files.find(f =>
-    stem(f) === node
-    || stem(f) === node.replace(/[\\/:*?"<>|]/g, '-')
-    || norm(stem(f)) === norm(node)) || null
-}
 
 /** 报告展示用标签清洗：<br/> 换行标记 → 「 · 」（源数据不动） */
 const reportLabel = s => String(s || '').replace(/<br\s*\/?>/gi, ' · ').replace(/\s{2,}/g, ' ').trim()
