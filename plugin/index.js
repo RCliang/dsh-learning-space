@@ -33,7 +33,7 @@ function parseFrontmatter(text) {
 }
 
 /** 解析 plan.md：mermaid 节点/边 + checkbox 状态 */
-function parsePlan(text) {
+export function parsePlan(text) {
   const fm = parseFrontmatter(text)
   const nodes = []
   const edges = []
@@ -61,8 +61,8 @@ function parsePlan(text) {
         for (const p of parts) pushNode(p.id, p.label, p.cls)
         for (let i = 0; i + 1 < parts.length; i++) edges.push([parts[i].id, parts[i + 1].id])
       } else {
-        const def = /^\s*([^\[\]:"']+?)\s*\["([^"]*)"\]\s*(?:::+(\w+))?/.exec(line)
-        if (def) pushNode(def[1].trim(), def[2], def[3])
+        const def = idDef(line)
+        if (def && def.label) pushNode(def.id, def.label, def.cls)
       }
     }
   }
@@ -91,6 +91,12 @@ function parsePlan(text) {
           .filter(k => { const nk = norm(k); return nk !== '' && nl !== '' && (nk.startsWith(nl) || nl.startsWith(nk)) })
           .sort((a, b) => norm(b).length - norm(a).length)
         if (cands.length) { st = cbStatus[cands[0]]; key = cands[0] }
+      }
+      if (st === undefined && n.label) {
+        const lead = s => String(s || '').split(/[：:—–]/)[0].replace(/[\s\u3000]/g, '')
+        const want = lead(n.label)
+        const found = want ? Object.keys(cbStatus).find(k => lead(k) === want) : ''
+        if (found) { st = cbStatus[found]; key = found }
       }
     }
     if (st !== undefined) n.status = st

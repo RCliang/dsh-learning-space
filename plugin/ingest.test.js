@@ -237,3 +237,47 @@ test('提示词点明路径并且不许改学习数据', () => {
   assert.match(retryPrompt(), /^【资料解析·重试】/)
   assert.match(PRESERVE_EXCERPT_LINE, /## 资料摘录/)
 })
+
+test('已有教学笔记只追加摘录，不按流程图编号另起一份', () => {
+  const original = '---\nnode: html-basics\n---\n\n# 控件是什么\n\n正文还在。\n'
+  const plan = { nodes: [{ id: 'A', label: 'html-basics: 控件是什么' }] }
+  const built = buildIngestWrites({
+    plan,
+    noteFiles: [{ name: 'html-basics.md', content: original }],
+    inbox: '',
+    parsed: {
+      nodes: [{ label: 'html-basics: 控件是什么', source: 'a.md', points: ['新要点'] }],
+      unmatched: [],
+    },
+    files: ['a.md'],
+    date: '2026-12-04',
+  })
+  assert.equal(built.writes.length, 1)
+  assert.equal(built.writes[0].file, 'notes/html-basics.md')
+  assert.match(built.writes[0].content, /正文还在/)
+  assert.match(built.writes[0].content, /新要点/)
+})
+
+test('不带引号的流程图标签不会被收成节点编号', async () => {
+  const { parsePlan } = await import('./index.js')
+  const plan = parsePlan(`---
+topic: 前端设计
+goal: x
+---
+
+\`\`\`mermaid
+graph TD
+    A[html-basics: 控件是什么]:::done
+    B[text-input: 文本输入]:::todo
+    A --> B
+\`\`\`
+
+## 学习顺序
+
+- [x] html-basics —— 控件是什么
+- [ ] text-input —— 文本输入
+`)
+  const a = plan.nodes.find(n => n.id === 'A')
+  assert.equal(a.label, 'html-basics: 控件是什么')
+  assert.notEqual(a.label, 'A')
+})
