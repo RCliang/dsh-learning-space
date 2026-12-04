@@ -10,6 +10,7 @@ import path from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID as cryptoRandomUUID } from 'node:crypto'
 import { annotateQuiz, appendQuizLog, parseQuizLog } from './quiz.js'
+import { isSkeletonPlan } from './ingest.js'
 
 export const inject = ['tools', 'webServer', 'sessionController', 'sessionTitle', 'sessions']
 
@@ -662,13 +663,7 @@ function focusPrompt(focusNode) {
   return `我选择现在学习这一节：「${focusNode}」。请直接教这个节点（先把笔记草稿写入对应 notes 文件，再开口讲）。不要先去讲顺序上更早的未学节点；缺的前置用一两句点明即可。`
 }
 
-// ── 计划成型检测 + 学习记录解析 ──────────────────
-
-const SKELETON_LABELS = ['无条件真理', '目标']
-/** 骨架 plan 签名：恰好两节点且标签为骨架对（/topic/create 与 init_topic 写入的初始骨架） */
-function isSkeletonPlan(nodes) {
-  return nodes.length === 2 && nodes.every(n => SKELETON_LABELS.includes(n.label))
-}
+// ── 学习记录解析 ──────────────────────────────────
 
 /** study-log.md → 条目数组（文件顺序，最早在前）；条目 = `## 日期 · 节点` + 要点/掌握行 */
 function parseStudyLog(text) {
