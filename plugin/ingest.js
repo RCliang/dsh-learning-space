@@ -190,6 +190,28 @@ export function appendInbox(existing, { date, source, why, points }) {
   return { added: fresh.length, content: insertBeforeTail(base, parts.cut, lines.join('\n')) }
 }
 
+/** 重写全文时补回现有「## 资料摘录」段；传入文本已有同一标题行则不重复 */
+export function preserveExcerpts(existing, incoming) {
+  const base = String(existing || '')
+  const next = String(incoming || '')
+  const headings = []
+  const re = /^## .*$/gm
+  let match
+  while ((match = re.exec(base))) headings.push({ index: match.index, line: match[0].replace(/\r$/, '') })
+  const have = new Set(next.split(/\r?\n/))
+  let extra = ''
+  for (let i = 0; i < headings.length; i++) {
+    const heading = headings[i]
+    if (!heading.line.startsWith('## 资料摘录')) continue
+    if (have.has(heading.line)) continue
+    const end = i + 1 < headings.length ? headings[i + 1].index : base.length
+    extra += base.slice(heading.index, end)
+  }
+  if (!extra) return next
+  if (!next) return extra
+  return next.endsWith('\n') ? next + extra : `${next}\n${extra}`
+}
+
 export function emptyIngest() {
   return {
     status: 'idle', sessionId: null, files: [], pending: [],

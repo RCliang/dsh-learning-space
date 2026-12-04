@@ -13,6 +13,7 @@ import { annotateQuiz, appendQuizLog, parseQuizLog } from './quiz.js'
 import {
   isSkeletonPlan, matchNoteFile, normalizeIngest, clipInbox, PRESERVE_EXCERPT_LINE,
   decideIngestRequest, decideSettle, latestTurnReply, buildIngestWrites, ingestPrompt, retryPrompt,
+  preserveExcerpts,
 } from './ingest.js'
 
 export const inject = ['tools', 'webServer', 'sessionController', 'sessionTitle', 'sessions']
@@ -1333,10 +1334,9 @@ export function apply(ctx, config) {
   }
 
   async function readIngestTurn(sessionId) {
-    try {
-      const page = await readEvents(sessionId)
+    const mapPage = records => {
       const events = []
-      for (const record of (page && page.records) || []) {
+      for (const record of records || []) {
         const ev = unwrapRecord(record)
         if (!ev) continue
         events.push({
@@ -1347,12 +1347,40 @@ export function apply(ctx, config) {
             : '',
         })
       }
-      const reply = latestTurnReply(events)
-      return { readable: true, running: reply.running, text: reply.text }
-    } catch {
-      // 读不到，或会话不存在（isSessionNotFound）：都算不可读
-      return { readable: false }
+      return events
     }
+    // 会话不存在才算丢失；超时或暂时读不到就继续等
+    const loadPage = async beforeSeq => {
+      try { return { page: await readEvents(sessionId, beforeSeq) } }
+      catch (err) {
+        if (isSessionNotFound(err)) return { lost: true }
+        return { wait: true }
+      }
+    }
+    const first = await loadPage()
+    if (first.lost) return { readable: false }
+    if (first.wait) return { readable: true, running: true, text: '' }
+    const page = first.page
+    let events = mapPage(page && page.records)
+    let reply = latestTurnReply(events)
+    const opened = turnEnds(page && page.records)
+    if (!reply.running && opened.n === 0) {
+      const older = []
+      let before = opened.min
+      let more = !!(page && page.hasMore)
+      for (let guard = 0; more && Number.isFinite(before) && before > 0 && guard < 25; guard++) {
+        const prev = await loadPage(before)
+        if (prev.lost) return { readable: false }
+        if (prev.wait) return { readable: true, running: true, text: '' }
+        older.unshift(mapPage(prev.page && prev.page.records))
+        const part = turnEnds(prev.page && prev.page.records)
+        if (!prev.page || !prev.page.hasMore || !Number.isFinite(part.min) || part.min >= before) break
+        before = part.min
+      }
+      if (older.length) events = older.flat().concat(events)
+      reply = latestTurnReply(events)
+    }
+    return { readable: true, running: reply.running, text: reply.text }
   }
 
   async function applyIngestResult(topic, state, parsed) {
@@ -1361,16 +1389,29 @@ export function apply(ctx, config) {
     try { plan = parsePlan(await readFile(path.join(topicDir, 'plan.md'), 'utf8')) } catch { plan = null }
     const noteFiles = []
     const unreadableNotes = new Set()
-    try {
-      const notesDir = path.join(topicDir, 'notes')
-      for (const name of await readdir(notesDir)) {
+    let notesUnlisted = false
+    const notesDir = path.join(topicDir, 'notes')
+    let noteNames = []
+    try { noteNames = await readdir(notesDir) }
+    catch (err) {
+      // 目录不存在才当空；列不出来就不能按空目录覆盖笔记
+      if (err.code === 'ENOENT') noteNames = []
+      else notesUnlisted = true
+    }
+    if (!notesUnlisted) {
+      for (const name of noteNames) {
         if (!name.endsWith('.md')) continue
         try { noteFiles.push({ name, content: await readFile(path.join(notesDir, name), 'utf8') }) }
         catch { unreadableNotes.add(name) }
       }
-    } catch { /* 无 notes 目录 */ }
+    }
     let inbox = ''
-    try { inbox = await readFile(path.join(topicDir, 'inbox.md'), 'utf8') } catch { inbox = '' }
+    let inboxUnreadable = false
+    try { inbox = await readFile(path.join(topicDir, 'inbox.md'), 'utf8') }
+    catch (err) {
+      if (err.code === 'ENOENT') inbox = ''
+      else inboxUnreadable = true
+    }
     const built = buildIngestWrites({
       plan, noteFiles, inbox, parsed, files: state.ingest.files,
       date: new Date().toISOString().slice(0, 10),
@@ -1386,7 +1427,8 @@ export function apply(ctx, config) {
       if (!allowedIngestRel(w.file)) { failWrite(label, w.noteKey); continue }
       const norm = String(w.file).replace(/\\/g, '/')
       const base = norm === 'inbox.md' ? '' : path.basename(norm)
-      if (base && unreadableNotes.has(base)) { failWrite(label, w.noteKey); continue }
+      if (base && (notesUnlisted || unreadableNotes.has(base))) { failWrite(label, w.noteKey); continue }
+      if (norm === 'inbox.md' && inboxUnreadable) { failWrite(label, w.noteKey); continue }
       try {
         const abs = norm === 'inbox.md'
           ? path.join(topicDir, 'inbox.md')
@@ -1430,7 +1472,16 @@ export function apply(ctx, config) {
       const ingest = await chainPending(topic, state, decision.ingest)
       return { keep: ingest.status === 'running', ingest }
     }
-    if (decision.action === 'lost' || decision.action === 'invalid') {
+    if (decision.action === 'lost') {
+      const sessionId = state.ingest.sessionId
+      if (sessionId && typeof ctx.sessionController.cancel === 'function') {
+        try { await ctx.sessionController.cancel({ sessionId }, AbortSignal.timeout(8000)) }
+        catch { /* 忽略取消失败 */ }
+      }
+      const ingest = await chainPending(topic, state, decision.ingest)
+      return { keep: ingest.status === 'running', ingest }
+    }
+    if (decision.action === 'invalid') {
       const ingest = await chainPending(topic, state, decision.ingest)
       return { keep: ingest.status === 'running', ingest }
     }
@@ -2046,8 +2097,23 @@ export function apply(ctx, config) {
         }
         if (args.action === 'save') {
           const abs = safeJoin(root, args.file, ['curriculum', 'journal'])
-          await mkdir(path.dirname(abs), { recursive: true })
-          await writeFile(abs, args.content ?? '', 'utf8')
+          const norm = String(args.file).replace(/\\/g, '/')
+          const courseFile = /^curriculum\/([^/]+)\/(?:notes\/[^/]+\.md|inbox\.md)$/.exec(norm)
+          if (courseFile) {
+            await withTopicLock(courseFile[1], async () => {
+              await mkdir(path.dirname(abs), { recursive: true })
+              let existing = ''
+              try { existing = await readFile(abs, 'utf8') }
+              catch (err) {
+                if (err.code === 'ENOENT') existing = ''
+                else throw err
+              }
+              await writeFile(abs, preserveExcerpts(existing, args.content ?? ''), 'utf8')
+            })
+          } else {
+            await mkdir(path.dirname(abs), { recursive: true })
+            await writeFile(abs, args.content ?? '', 'utf8')
+          }
           return { text: `已写入 ${args.file}` }
         }
         if (args.action === 'record_mistake') {

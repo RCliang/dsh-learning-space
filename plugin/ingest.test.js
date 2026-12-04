@@ -23,6 +23,7 @@ import {
   ingestPrompt,
   retryPrompt,
   PRESERVE_EXCERPT_LINE,
+  preserveExcerpts,
 } from './ingest.js'
 
 test('骨架计划不能解析', () => {
@@ -83,6 +84,26 @@ test('一轮结束后才交出助手文本', () => {
   assert.deepEqual(latestTurnReply(events), { running: true, text: '' })
   events.push({ type: 'turn/end', seq: 6 })
   assert.deepEqual(latestTurnReply(events), { running: false, text: '{"unmatched":[]}' })
+})
+
+test('传入正文没有资料摘录标题时保留原段落', () => {
+  const existing = '讲解原文\n\n## 资料摘录 · a.pdf · 2026-12-04\n\n- 极限\n\n## 其他\n\n尾部\n'
+  const merged = preserveExcerpts(existing, '新讲解\n')
+  assert.match(merged, /^新讲解\n/)
+  assert.match(merged, /## 资料摘录 · a.pdf · 2026-12-04\n\n- 极限/)
+  assert.equal(merged.includes('讲解原文'), false)
+  assert.equal(merged.includes('## 其他'), false)
+  assert.equal(merged.includes('尾部'), false)
+})
+
+test('传入正文已有相同资料摘录标题时不重复', () => {
+  const existing = '## 资料摘录 · a.pdf · 2026-12-04\n\n- 极限\n\n## 资料摘录 · b.pdf · 2026-12-04\n\n- 连续\n'
+  const incoming = '新讲解\n\n## 资料摘录 · a.pdf · 2026-12-04\n\n- 新要点\n'
+  const merged = preserveExcerpts(existing, incoming)
+  assert.equal(merged.match(/## 资料摘录 · a.pdf · 2026-12-04/g).length, 1)
+  assert.equal(merged.includes('- 极限'), false)
+  assert.match(merged, /## 资料摘录 · b.pdf · 2026-12-04/)
+  assert.match(merged, /^- 连续$/m)
 })
 
 test('摘录追加到原笔记，重复要点不写第二次', () => {
