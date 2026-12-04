@@ -1811,9 +1811,11 @@ export function apply(ctx, config) {
           const { topic, enabled } = await readBody(req)
           if (!validTopic(topic)) { send(400, { ok: false, error: 'invalid topic' }); return }
           const topicDir = path.join(root, 'curriculum', topic)
-          const state = await readSessionState(topicDir)
           const on = enabled !== false && enabled !== 'false'
-          await writeSessionState(topicDir, { ...state, webSearch: on })
+          await withTopicLock(topic, async () => {
+            const state = await readSessionState(topicDir)
+            await writeSessionState(topicDir, { ...state, webSearch: on })
+          })
           send(200, { ok: true, webSearch: on })
           return
         }
@@ -1877,7 +1879,10 @@ export function apply(ctx, config) {
           catch { send(404, { ok: false, error: `课程「${topic}」不存在` }); return }
           const state = await readSessionState(topicDir)
           const ws = await ensureCourseWorkspace(root, topic, state, workspace)
-          await writeSessionState(topicDir, { ...state, workspace: ws.workspace, workspaceOwned: false })
+          await withTopicLock(topic, async () => {
+            const fresh = await readSessionState(topicDir)
+            await writeSessionState(topicDir, { ...fresh, workspace: ws.workspace, workspaceOwned: false })
+          })
           send(200, { ok: true, workspace: ws.workspace, workspaceOwned: false })
           return
         }
