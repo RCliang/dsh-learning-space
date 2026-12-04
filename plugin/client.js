@@ -1302,13 +1302,155 @@ window.__ModuleLoader__.load({
       return `${(n / 1024 / 1024).toFixed(1)} MB`
     }
 
-    /** 材料列表 + 导入按钮 + 上传进度 + 错误展示 */
-    function MaterialList({ topic, onRefresh }) {
+    /** 解析状态文案。idle / 跳过不显示。 */
+    function describeIngest(ingest) {
+      if (!ingest || typeof ingest !== 'object') return null
+      const pending = Array.isArray(ingest.pending) ? ingest.pending : []
+      const applied = Array.isArray(ingest.applied) ? ingest.applied : []
+      const unmatchedN = Number(ingest.unmatched)
+      const unmatched = Number.isFinite(unmatchedN) ? unmatchedN : 0
+      const error = typeof ingest.error === 'string' ? ingest.error : ''
+      const files = Array.isArray(ingest.files) ? ingest.files.filter(name => typeof name === 'string' && name) : []
+      if (ingest.status === 'running') {
+        return {
+          failed: false,
+          lines: [pending.length ? `解析中…，另有 ${pending.length} 个文件排队` : '解析中…'],
+        }
+      }
+      if (ingest.status === 'done') {
+        let line
+        if (applied.length) {
+          line = `已归入「${applied.join('、')}」`
+          if (unmatched > 0) line += `，另有 ${unmatched} 条未归类`
+        } else if (unmatched > 0) line = `另有 ${unmatched} 条未归类`
+        else line = '没有可归入的内容'
+        const lines = [line]
+        if (error) lines.push(error)
+        return { failed: false, lines }
+      }
+      if (ingest.status === 'error') return { failed: true, lines: [`解析失败：${error}`], files }
+      return null
+    }
+
+    /** 材料列表 + 导入按钮 + 上传进度 + 解析状态 + 未归类 */
+    function MaterialList({ topic, onRefresh, onIngestSettled }) {
       const [uploading, setUploading] = useState(false)
       const [pct, setPct] = useState(0)
       const [err, setErr] = useState(null)
       // 材料列表折叠态：默认收起，与「导入材料」按钮同行展示数量
       const [open, setOpen] = useState(false)
+      const [inboxOpen, setInboxOpen] = useState(false)
+      const [ingest, setIngest] = useState(() => (topic && topic.ingest) || null)
+      const pollingRef = useRef(false)
+      const timerRef = useRef(null)
+      const pollGen = useRef(0)
+      const pollFlight = useRef(false)
+      const aliveRef = useRef(true)
+      // 本地轮询已经看到 done/error/idle 后，挡住 15 秒概览里还停在 running 的旧快照
+      const holdTerminal = useRef(false)
+      const topicNameRef = useRef(topic && topic.name)
+      const onRefreshRef = useRef(onRefresh)
+      const onSettledRef = useRef(onIngestSettled)
+      topicNameRef.current = topic && topic.name
+      onRefreshRef.current = onRefresh
+      onSettledRef.current = onIngestSettled
+      const ingestFromTopic = topic && topic.ingest
+
+      const stopPoll = () => {
+        pollingRef.current = false
+        pollGen.current += 1
+        if (timerRef.current != null) {
+          clearInterval(timerRef.current)
+          timerRef.current = null
+        }
+      }
+
+      const poll = async gen => {
+        if (gen !== pollGen.current || !pollingRef.current || !aliveRef.current || pollFlight.current) return
+        const name = topicNameRef.current
+        if (!name) return
+        pollFlight.current = true
+        try {
+          const r = await fetch(`/api/learning-space/materials/ingest?topic=${encodeURIComponent(name)}`)
+          let j = null
+          try { j = await r.json() } catch { j = null }
+          if (gen !== pollGen.current || !pollingRef.current || !aliveRef.current) return
+          if (!r.ok || !j || j.ok !== true || !j.ingest) return
+          const next = j.ingest
+          setIngest(next)
+          const status = next.status
+          if (status === 'done' || status === 'error' || status === 'idle') {
+            holdTerminal.current = true
+            stopPoll()
+            if (typeof onRefreshRef.current === 'function') onRefreshRef.current()
+            if (status === 'done' && typeof onSettledRef.current === 'function') onSettledRef.current()
+          }
+        } catch { /* 间隔到了再试，不把已上传的文件删掉 */ }
+        finally { pollFlight.current = false }
+      }
+
+      const startPoll = () => {
+        if (pollingRef.current) return
+        pollingRef.current = true
+        holdTerminal.current = false
+        const gen = pollGen.current
+        const run = () => { poll(gen) }
+        run()
+        if (timerRef.current != null) clearInterval(timerRef.current)
+        timerRef.current = setInterval(run, 3000)
+      }
+
+      useEffect(() => {
+        aliveRef.current = true
+        const current = topic && topic.ingest
+        if (current && current.status === 'running') {
+          setIngest(current)
+          startPoll()
+        }
+        return () => {
+          aliveRef.current = false
+          stopPoll()
+        }
+      }, [topic ? topic.name : ''])
+
+      useEffect(() => {
+        if (pollingRef.current) return
+        if (holdTerminal.current && ingestFromTopic && ingestFromTopic.status === 'running') return
+        setIngest(ingestFromTopic || null)
+        if (ingestFromTopic && ingestFromTopic.status === 'running') startPoll()
+      }, [ingestFromTopic])
+
+      const requestIngest = async names => {
+        if (!names || !names.length) return
+        const topicName = topicNameRef.current
+        if (!topicName) return
+        try {
+          const r = await fetch('/api/learning-space/materials/ingest', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ topic: topicName, files: names }),
+          })
+          let j = null
+          try { j = await r.json() } catch { j = null }
+          if (!aliveRef.current) return
+          if (!r.ok || !j || j.ok !== true) {
+            toast.error('资料解析没有开始', (j && j.error) || '')
+            return
+          }
+          if (j.skipped) return
+          if (j.status === 'running' || j.status === 'queued') {
+            setIngest(prev => {
+              if (prev && prev.status === 'running') return prev
+              return { status: 'running', files: names, pending: [], applied: [], unmatched: 0, error: '' }
+            })
+            startPoll()
+          }
+        } catch (e) {
+          if (!aliveRef.current) return
+          toast.error('资料解析没有开始', String(e && e.message || e))
+        }
+      }
+
       const materials = (topic && topic.materials) || []
       const doUpload = async files => {
         setUploading(true); setPct(0); setErr(null)
@@ -1322,12 +1464,22 @@ window.__ModuleLoader__.load({
             toast.success('材料已导入', `${(res && res.files ? res.files.length : files.length) || files.length} 个文件`)
           }
           onRefresh()
+          const saved = res && Array.isArray(res.files) ? res.files : []
+          const names = []
+          for (const f of saved) {
+            const name = f && typeof f === 'object' ? f.name : f
+            if (typeof name === 'string' && name) names.push(name)
+          }
+          if (names.length) await requestIngest(names)
         } catch (e) {
           const msg = String(e.message || e)
           setErr('添加资料失败：' + msg); toast.error('添加资料失败', msg)
         }
         finally { setUploading(false) }
       }
+      const summary = describeIngest(ingest)
+      const inbox = topic && typeof topic.inbox === 'string' ? topic.inbox : ''
+      const showInbox = inbox.trim().length > 0
       return h('div', { className: 'ls-section' },
         h('div', { className: 'ls-side-head', style: { marginBottom: 0, flexWrap: 'wrap', rowGap: 6 } },
           h('span', {
@@ -1347,6 +1499,23 @@ window.__ModuleLoader__.load({
           h('div', { className: 'ls-upload-fill', style: { width: pct + '%' } })) : null,
         uploading ? h('div', { className: 'ls-empty' }, `上传中 ${pct}%…`) : null,
         err ? h('div', { className: 'ls-upload-err' }, err) : null,
+        summary ? h('div', {
+          className: summary.failed ? 'ls-upload-err' : 'ls-empty',
+          style: summary.failed ? { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } : null,
+        },
+          summary.lines.map((line, i) => h('div', { key: i }, line)),
+          summary.failed && summary.files.length ? h('button', {
+            className: 'ls-btn', type: 'button',
+            onClick: () => requestIngest(summary.files),
+          }, '重试') : null) : null,
+        showInbox ? h('div', { style: { marginTop: 8 } },
+          h('span', {
+            className: 'ls-h', style: { border: 'none', padding: 0, margin: 0, cursor: 'pointer', userSelect: 'none' },
+            onClick: () => setInboxOpen(!inboxOpen),
+          }, inboxOpen ? '▾ 未归类' : '▸ 未归类'),
+          inboxOpen ? h('div', { className: 'ls-md-p', style: { fontSize: 13, lineHeight: 1.8, marginTop: 6 } },
+            markdownLite(inbox),
+            topic.inboxTruncated ? h('div', { className: 'ls-empty' }, '未归类内容过长，这里只显示前面一部分。') : null) : null) : null,
       )
     }
 
@@ -1463,7 +1632,7 @@ window.__ModuleLoader__.load({
     }
 
     /** 选中课程详情：按 phase 组装——phase1 = PhaseCard + 摸底对话窗；phase2 = 现有布局 + 学习记录 + 学习对话窗 */
-    function TopicDetail({ topic, onStart, starting, chat, onOpenInSession, onRefresh, onToggleWebSearch }) {
+    function TopicDetail({ topic, onStart, starting, chat, onOpenInSession, onRefresh, onToggleWebSearch, onIngestSettled }) {
       const [quizTick, setQuizTick] = useState(0)
       const phase = topic.phase === 1 ? 1 : 2
       const total = topic.nodes.length || topic.order.length || 0
@@ -1511,7 +1680,7 @@ window.__ModuleLoader__.load({
           topic, defaultOpen: phase === 1, nodeStatus, starting,
           onStudy: label => onStart(topic.name, 2, false, label),
         }),
-        h(MaterialList, { topic, onRefresh }),
+        h(MaterialList, { topic, onRefresh, onIngestSettled }),
         h(QuizHistory, { topic: topic.name, refreshKey: quizTick }),
         phase === 2 ? h(StudyLogList, { topic }) : null,
         chat ? h(ChatWindow, {
@@ -1537,7 +1706,7 @@ window.__ModuleLoader__.load({
     }
 
     /** 专注页左栏：节点手风琴——点节点展开该节点的教学笔记（notes/<节点>.md） */
-    function NodeAccordion({ topic, onStudy, starting }) {
+    function NodeAccordion({ topic, onStudy, starting, noteReload }) {
       const [openNode, setOpenNode] = useState(null)
       const [notes, setNotes] = useState({})   // label -> content（''/null = 暂时无内容，展开期间继续跟取）
       const nodes = topic.nodes.length ? topic.nodes : (topic.order || []).map(l => ({ id: l, label: l, status: 'todo' }))
@@ -1547,16 +1716,17 @@ window.__ModuleLoader__.load({
       const openContent = openNode ? notes[openNode] : undefined
       const hasOpenContent = !!(openContent && String(openContent).trim())
       useEffect(() => {
-        if (!openNode || hasOpenContent) return undefined
+        if (!openNode) return undefined
         let alive = true
         const pull = () => fetch(`/api/learning-space/node-note?topic=${encodeURIComponent(topic.name)}&node=${encodeURIComponent(openNode)}`)
           .then(r => r.json())
           .then(j => { if (alive) setNotes(prev => ({ ...prev, [openNode]: j.ok ? j.content : null })) })
           .catch(() => { if (alive) setNotes(prev => ({ ...prev, [openNode]: null })) })
         pull()
+        if (hasOpenContent) return () => { alive = false }
         const t = setInterval(pull, 8000)
         return () => { alive = false; clearInterval(t) }
-      }, [openNode, hasOpenContent, topic.name])
+      }, [openNode, hasOpenContent, topic.name, noteReload])
       return h('div', { className: 'ls-section' },
         h('div', { className: 'ls-side-head', style: { marginBottom: 8 } },
           h('span', { className: 'ls-h', style: { border: 'none', padding: 0, margin: 0 } }, '知识节点（点击看教学内容）')),
@@ -1592,7 +1762,7 @@ window.__ModuleLoader__.load({
     }
 
     /** 专注学习页：左 = 教的知识（方案/学习记录/材料），右 = 问答对话窗，头部带返回 */
-    function StudyFocusView({ topic, onBack, onOpenInSession, onRefresh, onStart, starting }) {
+    function StudyFocusView({ topic, onBack, onOpenInSession, onRefresh, onStart, starting, noteReload, onIngestSettled }) {
       const [quizTick, setQuizTick] = useState(0)
       const phase = topic.phase === 1 ? 1 : 2
       const total = topic.nodes.length || topic.order.length || 0
@@ -1612,10 +1782,10 @@ window.__ModuleLoader__.load({
             topic.nodes.length ? h(NotificationBell, { nodes: topic.nodes }) : null),
           h(WorkspaceRow, { topic, onChanged: onRefresh }),
           h(NodeAccordion, {
-            topic, starting,
+            topic, starting, noteReload,
             onStudy: label => onStart(topic.name, 2, false, label),
           }),
-          h(MaterialList, { topic, onRefresh })),
+          h(MaterialList, { topic, onRefresh, onIngestSettled })),
         h('div', { className: 'ls-focus-right' },
           h(ChatWindow, {
             key: `${topic.name}-${phase}`,
@@ -1936,6 +2106,7 @@ window.__ModuleLoader__.load({
       const [modelSettings, setModelSettings] = useState(false)
       // 刚创建的会话：overview 还没刷新时先用它，对上一次后就不再覆盖
       const [liveSession, setLiveSession] = useState(null)
+      const [noteReload, setNoteReload] = useState(0)
 
       const load = useCallback(() => {
         fetch('/api/learning-space/overview').then(r => r.json())
@@ -2070,6 +2241,8 @@ window.__ModuleLoader__.load({
           onRefresh: load,
           onStart: startLearning,
           starting: starting === studyTopic.name,
+          noteReload,
+          onIngestSettled: () => setNoteReload(n => n + 1),
         }),
       )
       return h('div', { className: 'ls-panel' },
@@ -2102,6 +2275,7 @@ window.__ModuleLoader__.load({
                 onToggleWebSearch: toggleWebSearch,
                 onOpenInSession: sid => panelCtx && panelCtx.uiWorkspace && panelCtx.uiWorkspace.openSession(sid),
                 onRefresh: load,
+                onIngestSettled: () => setNoteReload(n => n + 1),
               })
             : h('div', { className: 'ls-empty' }, '在左侧新建或选择一门课程'),
         ) : null,
